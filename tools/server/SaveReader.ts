@@ -126,7 +126,7 @@ export function readSave(username: string, data: Uint8Array, invs: InvLookup): S
         // sparse: id then a variable-width value, so it has to be walked
         for (let i = 0; i < varpCount; i++) {
             sav.pos += 2;
-            sav.gVarInt();
+            sav.gvarint();
         }
     } else {
         sav.pos += varpCount * 4;

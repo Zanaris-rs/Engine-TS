@@ -1,12 +1,11 @@
 // stdlib
-import { randomUUID } from 'crypto';
+import { randomInt, randomUUID } from 'crypto';
 import fs from 'fs';
 import { Worker } from 'worker_threads';
 
 // deps
 import * as rsbuf from '#/network/rsbuf/index.js';
 import { PlayerInfoProt } from '#/network/rsbuf/index.js';
-import kleur from 'kleur';
 import forge from 'node-forge';
 import { TTLCache } from '@isaacs/ttlcache';
 
@@ -49,7 +48,7 @@ import { NpcStat } from '#/engine/entity/NpcStat.js';
 import Obj from '#/engine/entity/Obj.js';
 import Player from '#/engine/entity/Player.js';
 import { PlayerLoading } from '#/engine/entity/PlayerLoading.js';
-import { EntityQueueState, PlayerQueueType } from '#/engine/entity/PlayerQueueRequest.js';
+import { PlayerQueueType } from '#/engine/entity/PlayerQueueRequest.js';
 import { PlayerStat } from '#/engine/entity/PlayerStat.js';
 import type { InputChunk } from '#/engine/entity/tracking/InputRing.js';
 import type { InputCapture } from '#/engine/entity/tracking/InputTracking.js';
@@ -95,15 +94,17 @@ import {
     trackSessionEventsPublished
 } from '#/server/Metrics.js';
 import Environment from '#/util/Environment.js';
+import type { MapChange } from '#tools/pack/core/Packer.js';
 import { fromBase37, toBase37, toSafeName } from '#/util/JString.js';
 import LinkList from '#/datastruct/LinkList.js';
-import { printDebug, printError, printInfo } from '#/util/Logger.js';
+import { printDebug, printError, printException, printInfo, printWarning } from '#/util/Logger.js';
 import OnDemand from './OnDemand.js';
 import { ObjDelayedRequest } from './entity/ObjDelayedRequest.js';
 import DbTableIndex from '#/cache/config/DbTableIndex.js';
 import VarBitType from '#/cache/config/VarBitType.js';
 import FriendlistLoaded from '#/network/game/server/model/FriendlistLoaded.js';
 import HashTable from '#/datastruct/HashTable.js';
+import { WorldQueue } from '#/engine/WorldQueue.js';
 
 const priv = forge.pki.privateKeyFromPem(fs.readFileSync('data/config/private.pem', 'ascii'));
 
@@ -169,6 +170,7 @@ class World {
 
     private static readonly TIMEOUT_NO_CONNECTION: number = 50; // 30s with no connection (16 ticks in osrs)
     private static readonly TIMEOUT_NO_RESPONSE: number = 100; // 60s without any response
+    private static readonly MAP_UPDATE_TICKS: number = 9;
 
     /**
      * Captures in flight, by offender username: the dedupe window, the
@@ -205,7 +207,7 @@ class World {
     // zones
     readonly zonesTracking: Set<Zone> = new Set();
     readonly locObjTracker: LinkList<LocObjEvent> = new LinkList();
-    readonly queue: LinkList<EntityQueueState> = new LinkList();
+    readonly queue: LinkList<WorldQueue> = new LinkList();
     readonly npcEventQueue: LinkList<NpcEventRequest> = new LinkList();
     readonly objDelayedQueue: LinkList<ObjDelayedRequest> = new LinkList();
 
@@ -217,6 +219,9 @@ class World {
     currentTick: number = 0; // the current tick of the game world.
     nextTick: number = 0; // the next time the game world should tick.
     shutdownTick: number = -1;
+    pendingSaves: number = 0;
+    mapUpdateTick: number = -1;
+    readonly mapUpdatePlayers: Set<Player> = new Set();
     pmCount: number = 1; // can't be 0 as clients will ignore the pm, their array is filled with 0 as default
 
     vars: Int32Array = new Int32Array(); // var shared
@@ -243,7 +248,7 @@ class World {
             try {
                 this.onLoginMessage(msg);
             } catch (err) {
-                console.error(err);
+                printException('Failed to handle login message', err);
             }
         });
 
@@ -251,7 +256,7 @@ class World {
             try {
                 this.onFriendMessage(msg);
             } catch (err) {
-                console.error(err);
+                printException('Failed to handle friend message', err);
             }
         });
     }
@@ -265,93 +270,99 @@ class World {
         return this.shutdownTick != -1 && this.currentTick >= this.shutdownTick - 50;
     }
 
-    reload(clearInvs: boolean = true): void {
-        OnDemand.reloadCache();
-        // midi lengths are memoised off that cache, so they are stale now
-        Midi.reset();
+    reload(clearInvs: boolean = true, changed: Set<string> | null = null): void {
+        const has = (tag: string) => changed === null || changed.has(tag);
 
-        VarPlayerType.load('data/pack');
-        VarBitType.load('data/pack');
-        ParamType.load('data/pack');
-        ObjType.load('data/pack');
-        LocType.load('data/pack');
-        NpcType.load('data/pack');
-        IdkType.load('data/pack');
-        SeqType.load('data/pack');
-        SpotanimType.load('data/pack');
-        CategoryType.load('data/pack');
-        EnumType.load('data/pack');
-        StructType.load('data/pack');
-        InvType.load('data/pack');
+        if (has('client') || has('ondemand')) {
+            OnDemand.reloadCache();
+            // midi lengths are memoised off that cache, so they are stale now
+            Midi.reset();
+        }
 
-        if (clearInvs) {
-            this.invs.clear();
-            for (let id = 0; id < InvType.count; id++) {
-                const inv = InvType.get(id);
+        if (has('varp')) VarPlayerType.load('data/pack');
+        if (has('varbit')) VarBitType.load('data/pack');
+        if (has('param')) ParamType.load('data/pack');
+        if (has('obj')) ObjType.load('data/pack');
+        if (has('loc')) LocType.load('data/pack');
+        if (has('npc')) NpcType.load('data/pack');
+        if (has('idk')) IdkType.load('data/pack');
+        if (has('seq')) SeqType.load('data/pack');
+        if (has('spotanim')) SpotanimType.load('data/pack');
+        if (has('category')) CategoryType.load('data/pack');
+        if (has('enum')) EnumType.load('data/pack');
+        if (has('struct')) StructType.load('data/pack');
 
-                if (inv.scope === InvType.SCOPE_SHARED) {
-                    this.invs.add(Inventory.fromType(id));
-                } else if (inv.scope === InvType.SCOPE_TEMP) {
-                    for (const player of this.playerLoop.all()) {
-                        if (player.invs.has(id)) {
-                            player.invs.delete(id);
+        if (has('inv')) {
+            InvType.load('data/pack');
+
+            if (clearInvs) {
+                this.invs.clear();
+                for (let id = 0; id < InvType.count; id++) {
+                    const inv = InvType.get(id);
+
+                    if (inv.scope === InvType.SCOPE_SHARED) {
+                        this.invs.add(Inventory.fromType(id));
+                    } else if (inv.scope === InvType.SCOPE_TEMP) {
+                        for (const player of this.playerLoop.all()) {
+                            if (player.invs.has(id)) {
+                                player.invs.delete(id);
+                            }
                         }
                     }
                 }
             }
         }
 
-        MesanimType.load('data/pack');
-        DbTableType.load('data/pack');
-        DbRowType.load('data/pack');
-        DbTableIndex.init();
-        HuntType.load('data/pack');
-        VarNpcType.load('data/pack');
-        VarSharedType.load('data/pack');
+        if (has('mesanim')) MesanimType.load('data/pack');
+        if (has('dbtable')) DbTableType.load('data/pack');
+        if (has('dbrow')) DbRowType.load('data/pack');
+        if (has('dbtable') || has('dbrow')) DbTableIndex.init();
+        if (has('hunt')) HuntType.load('data/pack');
+        if (has('varn')) VarNpcType.load('data/pack');
 
-        if (this.vars.length !== VarSharedType.count) {
-            const old = this.vars;
-            this.vars = new Int32Array(VarSharedType.count);
-            for (let i = 0; i < VarSharedType.count && i < old.length; i++) {
-                this.vars[i] = old[i];
-            }
+        if (has('vars')) {
+            VarSharedType.load('data/pack');
+            if (this.vars.length !== VarSharedType.count) {
+                const old = this.vars;
+                this.vars = new Int32Array(VarSharedType.count);
+                for (let i = 0; i < VarSharedType.count && i < old.length; i++) {
+                    this.vars[i] = old[i];
+                }
 
-            const oldString = this.varsString;
-            this.varsString = new Array(VarSharedType.count);
-            for (let i = 0; i < VarSharedType.count && i < old.length; i++) {
-                this.varsString[i] = oldString[i];
-            }
+                const oldString = this.varsString;
+                this.varsString = new Array(VarSharedType.count);
+                for (let i = 0; i < VarSharedType.count && i < old.length; i++) {
+                    this.varsString[i] = oldString[i];
+                }
 
-            for (let i = 0; i < this.vars.length; i++) {
-                const varsh = VarSharedType.get(i);
-                if (varsh.type === ScriptVarType.STRING) {
-                    // todo: "null"? another value?
-                    continue;
-                } else {
-                    this.vars[i] = varsh.type === ScriptVarType.INT ? 0 : -1;
+                for (let i = 0; i < this.vars.length; i++) {
+                    const varsh = VarSharedType.get(i);
+                    if (varsh.type === ScriptVarType.STRING) {
+                        // todo: "null"? another value?
+                        continue;
+                    } else {
+                        this.vars[i] = varsh.type === ScriptVarType.INT ? 0 : -1;
+                    }
                 }
             }
         }
 
-        Component.load('data/pack');
+        if (has('interface')) Component.load('data/pack');
 
-        const count = ScriptProvider.load('data/pack');
-        if (Environment.node.debug) {
+        if (has('script')) {
+            const count = ScriptProvider.load('data/pack');
             if (count === -1) {
-                this.broadcastMes('There was an issue while reloading scripts.');
-            } else {
-                this.broadcastMes(`Loaded ${count} scripts.`);
-            }
-        } else {
-            if (count === -1) {
-                printError('There was an issue while reloading scripts.');
-            } else {
-                printDebug(`Loaded ${count} scripts.`);
+                if (Environment.node.debug) {
+                    this.broadcastMes('There was an issue while reloading scripts.');
+                }
+            } else if (changed === null) {
+                printDebug(`Loaded ${count} scripts`);
             }
         }
 
-        // todo: check if any jag files changed (transmitted) then reload crcs, instead of always
-        makeCrcs();
+        if (has('client')) {
+            makeCrcs();
+        }
     }
 
     async start(skipMaps = false, startCycle = true): Promise<void> {
@@ -384,12 +395,6 @@ class World {
             if (Environment.build.startup) {
                 this.rebuild();
             }
-        }
-
-        if (Environment.web.port === 80) {
-            printInfo(kleur.green().bold('World ready') + kleur.white().bold(': Visit http://localhost/rs2.cgi'));
-        } else {
-            printInfo(kleur.green().bold('World ready') + kleur.white().bold(': Visit http://localhost:' + Environment.web.port + '/rs2.cgi'));
         }
 
         if (startCycle) {
@@ -487,6 +492,10 @@ class World {
                 this.processShutdown();
             }
 
+            if (this.mapUpdateTick !== -1 && tick >= this.mapUpdateTick) {
+                this.processMapUpdate();
+            }
+
             if (tick % World.PLAYER_SAVERATE === 0 && tick > 0) {
                 // auto-save players every 15 mins
                 this.savePlayers();
@@ -569,11 +578,17 @@ class World {
             }
 
             if (Environment.node.debugProfile) {
-                printInfo(`tick ${this.currentTick}: ${this.cycleStats[WorldStat.CYCLE]}/${this.tickRate} ms, ${Math.trunc(process.memoryUsage().heapTotal / 1024 / 1024)} MB heap`);
-                printDebug(`${this.getTotalPlayers()}/${World.PLAYERS} players | ${this.getTotalNpcs()}/${World.NPCS} npcs | ${this.gameMap.getTotalZones()} zones | ${this.gameMap.getTotalLocs()} locs | ${this.gameMap.getTotalObjs()} objs`);
-                printDebug(
-                    `${this.cycleStats[WorldStat.WORLD]} ms world | ${this.cycleStats[WorldStat.CLIENT_IN]} ms client in | ${this.cycleStats[WorldStat.NPC]} ms npcs | ${this.cycleStats[WorldStat.PLAYER]} ms players | ${this.cycleStats[WorldStat.LOGOUT]} ms logout | ${this.cycleStats[WorldStat.LOGIN]} ms login | ${this.cycleStats[WorldStat.ZONE]} ms zones | ${this.cycleStats[WorldStat.CLIENT_OUT]} ms client out | ${this.cycleStats[WorldStat.CLEANUP]} ms cleanup`
-                );
+                const time = `tick ${this.currentTick}: ${this.cycleStats[WorldStat.CYCLE]}/${this.tickRate} ms`;
+                if (this.tickRate > 0 && this.cycleStats[WorldStat.CYCLE] > this.tickRate) {
+                    const stats = this.cycleStats;
+                    printWarning(
+                        `Slow ${time} (world ${stats[WorldStat.WORLD]}, client in ${stats[WorldStat.CLIENT_IN]}, npcs ${stats[WorldStat.NPC]}, players ${stats[WorldStat.PLAYER]}, logout ${stats[WorldStat.LOGOUT]}, login ${stats[WorldStat.LOGIN]}, zones ${stats[WorldStat.ZONE]}, client out ${stats[WorldStat.CLIENT_OUT]}, cleanup ${stats[WorldStat.CLEANUP]})`
+                    );
+                } else if (this.currentTick % 100 === 0) {
+                    printDebug(
+                        `${time}, ${Math.trunc(process.memoryUsage().heapTotal / 1024 / 1024)} MB heap, ${this.getTotalPlayers()} players, ${this.getTotalNpcs()} npcs, ${this.gameMap.getTotalZones()} zones, ${this.gameMap.getTotalLocs()} locs, ${this.gameMap.getTotalObjs()} objs`
+                    );
+                }
             }
 
             this.currentTick++;
@@ -583,10 +598,7 @@ class World {
 
             setTimeout(this.cycle.bind(this), Math.max(0, this.tickRate - (Date.now() - start) - drift));
         } catch (err) {
-            if (err instanceof Error) {
-                printError('eep eep cabbage! An unhandled error occurred during the cycle: ' + err.message);
-                console.error(err.stack);
-            }
+            printException('eep eep cabbage! An unhandled error occurred during the cycle', err);
 
             printError('Removing all players...');
 
@@ -609,8 +621,7 @@ class World {
 
         // - world queue
         for (const request of this.queue.all()) {
-            const delay = request.delay--;
-            if (delay > 0) {
+            if (this.currentTick < request.executionTick) {
                 continue;
             }
 
@@ -632,7 +643,7 @@ class World {
                     this.enqueueScript(script, script.popInt());
                 }
             } catch (err) {
-                console.error(err);
+                printException(`Failed to run queued script ${script.script.name}`, err);
             }
         }
 
@@ -646,7 +657,7 @@ class World {
                 request.unlink();
                 this.addObj(request.obj, request.receiver64, request.duration);
             } catch (err) {
-                console.error(err);
+                printException('Failed to add delayed obj', err);
             }
         }
 
@@ -709,7 +720,7 @@ class World {
                     this.logPublicChat(player, player.logMessage);
                 }
             } catch (err) {
-                console.error(err);
+                printException(`Failed to process input for ${player.username}`, err);
                 if (isClientConnected(player)) {
                     player.logout();
                     player.client.close();
@@ -744,7 +755,7 @@ class World {
             try {
                 npc.turn();
             } catch (err) {
-                console.error(err);
+                printException(`Failed to process NPC ${NpcType.get(npc.type).debugname ?? npc.type} (nid ${npc.nid})`, err);
                 this.removeNpc(npc, 0);
             }
         }
@@ -801,7 +812,7 @@ class World {
                     player.validateDistanceWalked();
                 }
             } catch (err) {
-                console.error(err);
+                printException(`Failed to process ${player.username}`, err);
                 if (isClientConnected(player)) {
                     player.logout();
                     player.client.close();
@@ -817,7 +828,7 @@ class World {
 
         for (const player of this.playerLoop.all()) {
             let force = false;
-            if (this.shutdown || this.currentTick - player.lastResponse >= World.TIMEOUT_NO_RESPONSE) {
+            if (this.shutdown || this.currentTick - player.lastResponse >= World.TIMEOUT_NO_RESPONSE || (this.mapUpdateTick !== -1 && this.currentTick >= this.mapUpdateTick && this.mapUpdatePlayers.has(player))) {
                 // world shutdown or x-logged / timed out for 60s: force logout
                 player.loggingOut = true;
                 force = true;
@@ -1054,7 +1065,7 @@ class World {
                 }
                 // If this is false, we have not constructed our LinkedList properly somewhere
                 else {
-                    console.error('Loc Obj event is invalid');
+                    printError('Loc Obj event is invalid');
                 }
             }
 
@@ -1063,10 +1074,7 @@ class World {
                 zone.computeShared();
             }
         } catch (err) {
-            if (err instanceof Error) {
-                printError(`Error during processZones: ${err.message}`);
-                console.error(err.stack);
-            }
+            printException('Failed to process zones', err);
         }
         this.cycleStats[WorldStat.ZONE] = Date.now() - start;
     }
@@ -1206,7 +1214,7 @@ class World {
                 // - flush packets
                 player.encodeOut();
             } catch (err) {
-                console.error(err);
+                printException(`Failed to send output to ${player.username}`, err);
                 if (isClientConnected(player)) {
                     player.logout();
                     player.client.close();
@@ -1322,11 +1330,60 @@ class World {
         if (online === 0 && this.logoutRequests.size === 0) {
             printInfo('Server shutdown complete');
             process.exit(0);
+        } else if (online === 0 && this.logoutRequests.size !== this.pendingSaves) {
+            this.pendingSaves = this.logoutRequests.size;
+            printInfo(`Waiting on ${this.pendingSaves} player save${this.pendingSaves === 1 ? '' : 's'}`);
         }
 
         if (duration > 2) {
             // after 1 second, kick into high gear (need time to flush logout packets first)
             this.tickRate = 0;
+        }
+    }
+
+    private processMapUpdate(): void {
+        for (const player of this.mapUpdatePlayers) {
+            if (player.slot === -1 || this.players[player.slot] !== player) {
+                this.mapUpdatePlayers.delete(player);
+                continue;
+            }
+
+            player.loggingOut = true;
+            if (isClientConnected(player)) {
+                player.addSessionLog(LoggerEventType.ENGINE, 'Logged out for map update');
+                player.logout();
+                player.client.close();
+            }
+        }
+
+        if (this.mapUpdatePlayers.size === 0) {
+            this.mapUpdateTick = -1;
+        }
+    }
+
+    applyMapChanges(maps: [string, MapChange][]): void {
+        let client = false;
+        for (const [xz, change] of maps) {
+            if (change.m || change.l) {
+                client = true;
+            }
+            try {
+                this.gameMap.applyMapChange(xz, change);
+            } catch (err) {
+                printException(`Failed to apply map change ${xz}`, err);
+            }
+        }
+
+        if (!client) {
+            return;
+        }
+
+        this.mapUpdateTick = this.currentTick + World.MAP_UPDATE_TICKS;
+        for (const player of this.playerLoop.all()) {
+            this.mapUpdatePlayers.add(player);
+        }
+        for (const player of this.mapUpdatePlayers) {
+            player.write(new UpdateRebootTimer(World.MAP_UPDATE_TICKS));
         }
     }
 
@@ -1344,7 +1401,7 @@ class World {
     }
 
     enqueueScript(script: ScriptState, delay: number = 0): void {
-        this.queue.addTail(new EntityQueueState(script, delay + 1));
+        this.queue.addTail(new WorldQueue(script, this.currentTick + delay + 1));
     }
 
     getInventory(inv: number): Inventory | null {
@@ -1430,6 +1487,13 @@ class World {
         }
     }
 
+    removeStaticNpc(npc: Npc): void {
+        this.removeNpc(npc, -1);
+        rsbuf.removeNpc(npc.nid);
+        this.npcs.remove(npc.nid);
+        npc.cleanup();
+    }
+
     getLoc(x: number, z: number, level: number, locId: number): Loc | null {
         return this.gameMap.getZone(x, z, level).getLoc(x, z, locId);
     }
@@ -1447,7 +1511,6 @@ class World {
     }
 
     addLoc(loc: Loc, duration: number): void {
-        // printDebug(`[World] addLoc => name: ${LocType.get(loc.type).name}, duration: ${duration}`);
         const type: LocType = LocType.get(loc.type);
         if (type.blockwalk) {
             changeLocCollision(loc.shape, loc.angle, type.blockrange, type.length, type.width, type.active, loc.x, loc.z, loc.level, true);
@@ -1498,14 +1561,12 @@ class World {
     }
 
     mergeLoc(loc: Loc, player: Player, startCycle: number, endCycle: number, south: number, east: number, north: number, west: number): void {
-        // printDebug(`[World] mergeLoc => name: ${LocType.get(loc.type).name}`);
         const zone: Zone = this.gameMap.getZone(loc.x, loc.z, loc.level);
         zone.mergeLoc(loc, player, startCycle, endCycle, south, east, north, west);
         this.trackZone(zone);
     }
 
     animLoc(loc: Loc, seq: number): void {
-        // printDebug(`[World] animLoc => name: ${LocType.get(loc.type).name}, seq: ${seq}`);
         const zone: Zone = this.gameMap.getZone(loc.x, loc.z, loc.level);
         zone.animLoc(loc, seq);
         this.trackZone(zone);
@@ -1603,7 +1664,6 @@ class World {
     }
 
     changeObj(obj: Obj, newCount: number): void {
-        // printDebug(`[World] changeObj => name: ${ObjType.get(obj.type).name}, receiverId: ${receiverId}, newCount: ${newCount}`);
         const zone: Zone = this.gameMap.getZone(obj.x, obj.z, obj.level);
         zone.changeObj(obj, obj.count, newCount);
         this.trackZone(zone);
@@ -1615,7 +1675,6 @@ class World {
         if (!obj.isActive) {
             return;
         }
-        // printDebug(`[World] removeObj => name: ${ObjType.get(obj.type).name}, duration: ${duration}`);
         const zone: Zone = this.gameMap.getZone(obj.x, obj.z, obj.level);
         const adjustedDuration = this.scaleByPlayerCount(duration);
         zone.removeObj(obj);
@@ -1644,7 +1703,6 @@ class World {
     // ----
 
     addFriend(player: Player, targetUsername37: bigint) {
-        //printDebug(`[World] addFriend => player: ${player.username}, target: ${targetUsername37} (${fromBase37(targetUsername37)})`);
         this.friendThread.postMessage({
             type: 'player_friendslist_add',
             username: player.username,
@@ -1653,7 +1711,6 @@ class World {
     }
 
     removeFriend(player: Player, targetUsername37: bigint) {
-        //printDebug(`[World] removeFriend => player: ${player.username}, target: ${targetUsername37} (${fromBase37(targetUsername37)})`);
         this.friendThread.postMessage({
             type: 'player_friendslist_remove',
             username: player.username,
@@ -1662,7 +1719,6 @@ class World {
     }
 
     addIgnore(player: Player, targetUsername37: bigint) {
-        //printDebug(`[World] addIgnore => player: ${player.username}, target: ${targetUsername37} (${fromBase37(targetUsername37)})`);
         this.friendThread.postMessage({
             type: 'player_ignorelist_add',
             username: player.username,
@@ -1671,7 +1727,6 @@ class World {
     }
 
     removeIgnore(player: Player, targetUsername37: bigint) {
-        //printDebug(`[World] removeIgnore => player: ${player.username}, target: ${targetUsername37} (${fromBase37(targetUsername37)})`);
         this.friendThread.postMessage({
             type: 'player_ignorelist_remove',
             username: player.username,
@@ -1742,8 +1797,6 @@ class World {
     }
 
     sendPrivateMessage(player: Player, targetUsername37: bigint, message: string): void {
-        //printDebug(`[World] sendPrivateMessage => player: ${player.username}, target: ${targetUsername37} (${fromBase37(targetUsername37)}), message: '${message}'`);
-
         this.friendThread.postMessage({
             type: 'private_message',
             username: player.username,
@@ -1861,44 +1914,56 @@ class World {
         this.devThread.on('message', msg => {
             try {
                 if (msg.type === 'dev_reload') {
-                    this.reload();
+                    try {
+                        this.reload(true, new Set(msg.changed));
+                    } finally {
+                        this.applyMapChanges(msg.maps);
+                    }
                 } else if (msg.type === 'dev_failure') {
                     if (msg.error) {
-                        console.error(msg.error);
+                        printError(msg.error);
 
-                        this.broadcastMes(msg.error.replaceAll(`${Environment.build.srcDir}/scripts/`, ''));
-                        this.broadcastMes('Check the console for more information.');
+                        const lines: string[] = msg.error.replaceAll(`${Environment.build.srcDir}/`, '').split('\n');
+                        this.broadcastMes(lines[0]);
+                        if (lines.length > 1) {
+                            this.broadcastMes('Check the console for more information.');
+                        }
                     }
                 } else if (msg.type === 'dev_progress') {
                     if (msg.broadcast) {
-                        printDebug(msg.broadcast);
-
+                        printInfo(msg.broadcast);
                         this.broadcastMes(msg.broadcast);
                     } else if (msg.text) {
                         printInfo(msg.text);
                     }
                 }
             } catch (err) {
-                console.error(err);
+                printException('Failed to apply dev changes', err);
             }
         });
 
         // todo: catch all cases where it might exit instead of throwing an error, so we aren't
         // re-initializing the file watchers after errors
+        this.devThread.on('error', err => printException('Dev thread error', err));
+
         this.devThread.on('exit', () => {
             try {
                 // todo: remove this mes after above the todo above is addressed
                 this.broadcastMes('Error while rebuilding - see console for more info.');
 
-                this.createDevThread();
+                setTimeout(() => {
+                    this.createDevThread();
+                    this.rebuild();
+                }, 1000);
             } catch (err) {
-                console.error(err);
+                printException('Failed to restart dev thread', err);
             }
         });
     }
 
     rebootTimer(duration: number): void {
         this.shutdownTick = this.currentTick + duration;
+        printInfo(duration > 0 ? `Server shutting down in ${Math.ceil((duration * World.TICKRATE) / 1000)} seconds` : 'Server shutting down');
 
         for (const player of this.playerLoop.all()) {
             player.write(new UpdateRebootTimer(this.shutdownTick - this.currentTick));
@@ -1923,12 +1988,15 @@ class World {
         }
     }
 
-    rebuild() {
-        if (this.devThread) {
-            this.devThread.postMessage({
-                type: 'world_rebuild'
-            });
+    rebuild(): boolean {
+        if (!this.devThread) {
+            return false;
         }
+
+        this.devThread.postMessage({
+            type: 'world_rebuild'
+        });
+        return true;
     }
 
     onLoginMessage(msg: GenericLoginThreadResponse) {
@@ -2044,9 +2112,7 @@ class World {
                 this.newPlayers.add(player);
                 client.state = 1;
             } catch (err) {
-                if (err instanceof Error) {
-                    console.error(username, err.message);
-                }
+                printException(`Failed to load save for ${username}`, err);
 
                 // bad save :( the player won't be happy
                 client.send(Uint8Array.from([13]));
@@ -2066,6 +2132,8 @@ class World {
 
             if (success) {
                 this.logoutRequests.delete(username);
+            } else {
+                printWarning(`Could not save ${username}, retrying in 15 seconds`);
             }
         }
     }
@@ -2079,7 +2147,6 @@ class World {
                 // TODO make getPlayerByUsername37?
                 const player = this.getPlayerByUsername(fromBase37(username37));
                 if (!player) {
-                    printError(`FriendThread: player ${fromBase37(username37)} not found`);
                     return;
                 }
 
@@ -2095,7 +2162,6 @@ class World {
                 // TODO make getPlayerByUsername37?
                 const player = this.getPlayerByUsername(fromBase37(username37));
                 if (!player) {
-                    printError(`FriendThread: player ${fromBase37(username37)} not found`);
                     return;
                 }
 
@@ -2115,7 +2181,6 @@ class World {
 
                 const player = this.getPlayerByUsername(fromBase37(target));
                 if (!player) {
-                    printError(`FriendThread: player ${fromBase37(target)} not found`);
                     return;
                 }
 
@@ -2184,7 +2249,7 @@ class World {
                 printError('Unknown friend message: ' + opcode);
             }
         } catch (err) {
-            console.log(err);
+            printException(`Failed to handle friend message ${opcode}`, err);
         }
     }
 
@@ -2254,11 +2319,22 @@ class World {
             const _loginServer = World.loginBuf.g1(); // jagex stores player saves on different servers
             client.send(Uint8Array.from([0]));
 
+            client.loginSeed = [randomInt(0x1000000), randomInt(0x100000000) | 0];
+
             const seed = new Packet(new Uint8Array(8));
-            seed.p4(Math.floor(Math.random() * 0x00ffffff));
-            seed.p4(Math.floor(Math.random() * 0xffffffff));
+            seed.p4(client.loginSeed[0]);
+            seed.p4(client.loginSeed[1]);
             client.send(seed.data);
         } else if (client.opcode === 16 || client.opcode === 18) {
+            const loginSeed = client.loginSeed;
+            client.loginSeed = null;
+
+            if (!loginSeed) {
+                client.send(Uint8Array.from([11]));
+                client.close();
+                return;
+            }
+
             let rev = World.loginBuf.g1();
             if (rev === 0xff) {
                 rev = World.loginBuf.g2();
@@ -2295,6 +2371,13 @@ class World {
             for (let i = 0; i < 4; i++) {
                 seed[i] = World.loginBuf.g4s();
             }
+
+            if (seed[2] !== loginSeed[0] || seed[3] !== loginSeed[1]) {
+                client.send(Uint8Array.from([6]));
+                client.close();
+                return;
+            }
+
             client.decryptor = new Isaac(seed);
 
             for (let i = 0; i < 4; i++) {
@@ -2303,8 +2386,8 @@ class World {
             client.encryptor = new Isaac(seed);
 
             const uid = World.loginBuf.g4s();
-            const username = World.loginBuf.gjstr();
-            const password = World.loginBuf.gjstr();
+            const username = World.loginBuf.gstr();
+            const password = World.loginBuf.gstr();
 
             if (Environment.node.production && Environment.node.rateLimitDeviceLogin > 0) {
                 const last = this.loginDeviceAttempts.get(`${uid}@${client.remoteAddress}`);

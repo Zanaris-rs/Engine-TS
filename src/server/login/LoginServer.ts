@@ -29,7 +29,7 @@ import {
 } from '#/server/login/MessageCentre.js';
 import Environment from '#/util/Environment.js';
 import { toSafeName } from '#/util/JString.js';
-import { printInfo } from '#/util/Logger.js';
+import { printError, printInfo } from '#/util/Logger.js';
 import { startManagementWeb } from '#/web.js';
 import InvType from '#/cache/config/InvType.js';
 
@@ -273,6 +273,25 @@ export default class LoginServer {
         return false;
     }
 
+    async writeSave(raw: Buffer, profile: string, username: string): Promise<boolean> {
+        let problem: string | null = null;
+        if (!PlayerLoading.verify(new Packet(raw))) {
+            problem = 'the save is invalid';
+        } else if (await this.wouldResetSaveFile(raw, profile, username)) {
+            problem = 'it would reset progress';
+        }
+
+        // the world drops its copy after logout so keep rejected saves for recovery
+        const file = `data/players/${profile}/${username}.sav${problem ? '.rejected' : ''}`;
+        await fsp.mkdir(`data/players/${profile}`, { recursive: true });
+        await fsp.writeFile(file, raw);
+
+        if (problem) {
+            printError(`Rejected save for ${username}: ${problem}, kept a copy in ${file}`);
+        }
+        return problem === null;
+    }
+
     constructor() {
         if (Environment.login.enabled && !Environment.easyStartup) {
             startManagementWeb();
@@ -415,7 +434,7 @@ export default class LoginServer {
                                     const save = await fsp.readFile(`data/players/${profile}/${username}.sav`);
                                     if (!save || !PlayerLoading.verify(new Packet(save))) {
                                         // Extreme safety check for savefile existing but having bad data on read:
-                                        console.error('on reconnect, account_id %s had invalid save data on disk', account.id);
+                                        printError(`Rejected reconnect for account_id ${account.id}: invalid save on disk`);
                                         this.rejectLoginForSafety(sendReply, replyTo);
                                         return;
                                     }
@@ -485,7 +504,7 @@ export default class LoginServer {
                                 // not an error - never logged in before
                                 // ^ Only not an error if the user has never logged in before:
                                 if (account.logout_time !== null) {
-                                    console.error('on login, account_id %s had no save data on disk!', account.id);
+                                    printError(`Rejected login for account_id ${account.id}: no save on disk`);
                                     this.rejectLoginForSafety(sendReply, replyTo);
                                     return;
                                 } else {
@@ -508,7 +527,7 @@ export default class LoginServer {
                                 const save = await fsp.readFile(`data/players/${profile}/${username}.sav`);
                                 // Extreme safety check for savefile existing but having bad data on read:
                                 if (!save || !PlayerLoading.verify(new Packet(save))) {
-                                    console.error('on login, account_id %s had invalid save data on disk!', account.id);
+                                    printError(`Rejected login for account_id ${account.id}: invalid save on disk`);
                                     this.rejectLoginForSafety(sendReply, replyTo);
                                     return;
                                 }
@@ -556,17 +575,7 @@ export default class LoginServer {
                         const { replyTo, username, save, adventure } = msg;
 
                         const raw = Buffer.from(save, 'base64');
-                        let saved = false;
-                        if (PlayerLoading.verify(new Packet(raw)) && !(await this.wouldResetSaveFile(raw, profile, username))) {
-                            if (!fs.existsSync(`data/players/${profile}`)) {
-                                await fsp.mkdir(`data/players/${profile}`, { recursive: true });
-                            }
-
-                            await fsp.writeFile(`data/players/${profile}/${username}.sav`, raw);
-                            saved = true;
-                        } else {
-                            console.error(username, 'Invalid save file');
-                        }
+                        const saved = await this.writeSave(raw, profile, username);
 
                         const account = await loadAccount(username, profile);
 
@@ -604,14 +613,7 @@ export default class LoginServer {
                         const { username, save, adventure } = msg;
 
                         const raw = Buffer.from(save, 'base64');
-                        if (PlayerLoading.verify(new Packet(raw)) && !(await this.wouldResetSaveFile(raw, profile, username))) {
-                            if (!fs.existsSync(`data/players/${profile}`)) {
-                                await fsp.mkdir(`data/players/${profile}`, { recursive: true });
-                            }
-
-                            await fsp.writeFile(`data/players/${profile}/${username}.sav`, raw);
-                        } else {
-                            console.error(username, 'Invalid save file');
+                        if (!(await this.writeSave(raw, profile, username))) {
                             return;
                         }
 

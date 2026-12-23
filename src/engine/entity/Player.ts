@@ -223,7 +223,7 @@ export default class Player extends PathingEntity {
             const varp = VarPlayerType.get(id);
             if (varp.scope === VarPlayerType.SCOPE_PERM && this.vars[id] !== 0) {
                 sav.p2(id);
-                sav.pVarInt(this.vars[id]);
+                sav.pvarint(this.vars[id]);
             }
         }
 
@@ -803,17 +803,17 @@ export default class Player extends PathingEntity {
             this.protect = false;
         }
 
-        if (this.modalState === ModalState.NONE) {
-            return;
-        }
-
-        this.modalState = ModalState.NONE;
-
         // close any input dialogue suspended scripts.
         if (this.activeScript?.execution === ScriptState.COUNTDIALOG || this.activeScript?.execution === ScriptState.PAUSEBUTTON) {
             this.activeScript = null;
             this.resumeButtons = [];
         }
+
+        if (this.modalState === ModalState.NONE) {
+            return;
+        }
+
+        this.modalState = ModalState.NONE;
 
         // close any main viewport interface
         if (this.modalMain !== -1) {
@@ -1202,6 +1202,14 @@ export default class Player extends PathingEntity {
 
         const opTrigger = this.getOpTrigger();
         const apTrigger = this.getApTrigger();
+
+        if (
+            (this.targetOp === ServerTriggerType.APPLAYERU || this.targetOp === ServerTriggerType.APNPCU || this.targetOp === ServerTriggerType.APLOCU || this.targetOp === ServerTriggerType.APOBJU) &&
+            !this.getInventory(InvType.INV)?.hasAt(this.lastUseSlot, this.lastUseItem)
+        ) {
+            this.clearInteraction();
+            return false;
+        }
 
         // Run the opTrigger if it exists and Player is within range
         // allowOpScenery controls if Locs and Objs can be op'd
@@ -2194,7 +2202,6 @@ export default class Player extends PathingEntity {
     runScript(script: ScriptState, protect: boolean = false, force: boolean = false) {
         if (!force && protect && (this.protect || this.delayed)) {
             // can't get protected access, bye-bye
-            // printDebug('No protected access:', script.script.name, protect, this.protect);
             return -1;
         }
 
@@ -2223,11 +2230,13 @@ export default class Player extends PathingEntity {
     }
 
     executeScript(script: ScriptState, protect: boolean = false, force: boolean = false) {
-        // printDebug('Executing', script.script.name);
-
+        // clear weakqueue here instead of later so weakqueues added by resumed script
+        // arent dropped in closeModal
+        if (script === this.activeScript && (this.modalState & ModalState.MAIN) === ModalState.NONE) {
+            this.weakQueue.clear();
+        }
         const state = this.runScript(script, protect, force);
         if (state === -1) {
-            // printDebug('Script did not run', script.script.name, protect, this.protect);
             return;
         }
 

@@ -1,118 +1,123 @@
 import { CollisionFlag, LocAngle, LocShape } from '#/engine/routefinder/flags.js';
 
 export default class CollisionEngine {
-    private static readonly ZONE_SIZE = 8;
-    private static readonly ZONE_TILE_COUNT = CollisionEngine.ZONE_SIZE * CollisionEngine.ZONE_SIZE;
+    private static readonly ZONE_TILE_COUNT = 64;
+    private static readonly MAPSQUARE_ZONE_COUNT = 64;
+    private static readonly MAPSQUARE_COUNT = 256 * 256 * 4;
 
-    private readonly zones = new Map<number, Uint32Array>();
+    // a chunk holds the flags of 1024 zones
+    private static readonly CHUNK_SHIFT = 16;
+    private static readonly CHUNK_SIZE = 1 << CollisionEngine.CHUNK_SHIFT;
+    private static readonly CHUNK_MASK = CollisionEngine.CHUNK_SIZE - 1;
+    private static readonly UNALLOCATED = 0;
 
-    /**
-     * Stored for a zone that is allocated but holds no flags.
-     *
-     * An absent zone reads as CollisionFlag.NULL - off-map, impassable - while an
-     * allocated empty one reads as OPEN, so the map loader has to allocate all
-     * 123,648 zones to make the empty ones walkable. Only ~28% ever hold a flag,
-     * and the rest were 123,648 distinct all-zero Uint32Arrays.
-     *
-     * Sharing one instance keeps that distinction for free: it is all-zero, so
-     * `get` and `isFlagged` read OPEN out of it without knowing it is special.
-     *
-     * NEVER write through this. Writers must go through writableZoneByIndex(),
-     * which copies on first use - a write here would flag every empty zone on the
-     * map at once. Object.freeze cannot enforce it (it throws on typed arrays).
-     */
-    private static readonly EMPTY_ZONE: Uint32Array = new Uint32Array(CollisionEngine.ZONE_TILE_COUNT);
+    // Storage only grows with the zones that exist:
+    // mapsquareSlots: mapsquare on a level -> start of its 64 zone slots in zoneOffsets
+    // zoneOffsets: zone slot -> offset of that zone's 8x8 block of flags
+    // chunks: the flags, an offset picks the chunk with its high bits and the block inside it with the rest
+    // The first group of zone slots and the first block of flags stay unused so that 0 can mean unallocated.
+    private readonly mapsquareSlots = new Int32Array(CollisionEngine.MAPSQUARE_COUNT);
+    private zoneOffsets = new Int32Array(CollisionEngine.MAPSQUARE_ZONE_COUNT * 256);
+    private readonly chunks: Uint32Array[] = [new Uint32Array(CollisionEngine.CHUNK_SIZE)];
+    private nextZoneSlots = CollisionEngine.MAPSQUARE_ZONE_COUNT;
+    private nextOffset = CollisionEngine.ZONE_TILE_COUNT;
+    private readonly freeOffsets: number[] = [];
+    private allocatedZones = 0;
 
-    static zoneIndex(x: number, z: number, y: number): number {
-        return ((x >> 3) & 0x7ff) | (((z >> 3) & 0x7ff) << 11) | ((y & 0x3) << 22);
+    private static mapsquareIndex(x: number, z: number, y: number): number {
+        return ((z >> 6) & 0xff) | (((x >> 6) & 0xff) << 8) | ((y & 0x3) << 16);
     }
 
-    private static tileIndex(x: number, z: number): number {
-        return (x & 0x7) | ((z & 0x7) << 3);
+    private static zoneInMapsquare(x: number, z: number): number {
+        return ((x >> 3) & 0x7) | (((z >> 3) & 0x7) << 3);
     }
 
-    /**
-     * Marks a zone allocated - so it reads OPEN rather than NULL - without giving
-     * it storage. May return the shared EMPTY_ZONE; do not write through it.
-     */
-    private allocateIfAbsentByIndex(zoneIndex: number): Uint32Array {
-        let zone = this.zones.get(zoneIndex);
-        if (!zone) {
-            zone = CollisionEngine.EMPTY_ZONE;
-            this.zones.set(zoneIndex, zone);
+    // index of a tile inside the chunk that holds its zone
+    private static flagIndex(offset: number, x: number, z: number): number {
+        return (offset & CollisionEngine.CHUNK_MASK) + ((x & 0x7) | ((z & 0x7) << 3));
+    }
+
+    // a mapsquare without zone slots reads from the unused first group, which is always unallocated
+    private zoneOffset(x: number, z: number, y: number): number {
+        return this.zoneOffsets[this.mapsquareSlots[CollisionEngine.mapsquareIndex(x, z, y)] + CollisionEngine.zoneInMapsquare(x, z)];
+    }
+
+    private allocateZoneIfAbsent(x: number, z: number, y: number): number {
+        const mapsquare = CollisionEngine.mapsquareIndex(x, z, y);
+        let slots = this.mapsquareSlots[mapsquare];
+        if (slots === CollisionEngine.UNALLOCATED) {
+            if (this.nextZoneSlots === this.zoneOffsets.length) {
+                const grown = new Int32Array(this.zoneOffsets.length * 2);
+                grown.set(this.zoneOffsets);
+                this.zoneOffsets = grown;
+            }
+            slots = this.nextZoneSlots;
+            this.nextZoneSlots += CollisionEngine.MAPSQUARE_ZONE_COUNT;
+            this.mapsquareSlots[mapsquare] = slots;
         }
-        return zone;
-    }
 
-    /**
-     * Storage that is safe to write to, materialised on first use. EMPTY_ZONE is
-     * all-zero, so a freshly zeroed array is an exact copy of what it replaces.
-     */
-    private writableZoneByIndex(zoneIndex: number): Uint32Array {
-        const zone = this.zones.get(zoneIndex);
-        if (zone !== undefined && zone !== CollisionEngine.EMPTY_ZONE) {
-            return zone;
+        const slot = slots + CollisionEngine.zoneInMapsquare(x, z);
+        let offset = this.zoneOffsets[slot];
+        if (offset === CollisionEngine.UNALLOCATED) {
+            const freed = this.freeOffsets.pop();
+            if (freed !== undefined) {
+                offset = freed;
+            } else {
+                if (this.nextOffset === this.chunks.length << CollisionEngine.CHUNK_SHIFT) {
+                    this.chunks.push(new Uint32Array(CollisionEngine.CHUNK_SIZE));
+                }
+                offset = this.nextOffset;
+                this.nextOffset += CollisionEngine.ZONE_TILE_COUNT;
+            }
+            this.zoneOffsets[slot] = offset;
+            this.allocatedZones++;
         }
-
-        const materialised = new Uint32Array(CollisionEngine.ZONE_TILE_COUNT);
-        this.zones.set(zoneIndex, materialised);
-        return materialised;
+        return offset;
     }
 
     allocateIfAbsent(x: number, z: number, y: number): void {
-        this.allocateIfAbsentByIndex(CollisionEngine.zoneIndex(x, z, y));
+        this.allocateZoneIfAbsent(x, z, y);
     }
 
     deallocateIfPresent(x: number, z: number, y: number): void {
-        this.zones.delete(CollisionEngine.zoneIndex(x, z, y));
+        const slot = this.mapsquareSlots[CollisionEngine.mapsquareIndex(x, z, y)] + CollisionEngine.zoneInMapsquare(x, z);
+        const offset = this.zoneOffsets[slot];
+        if (offset !== CollisionEngine.UNALLOCATED) {
+            const start = offset & CollisionEngine.CHUNK_MASK;
+            this.chunks[offset >> CollisionEngine.CHUNK_SHIFT].fill(CollisionFlag.OPEN, start, start + CollisionEngine.ZONE_TILE_COUNT);
+            this.freeOffsets.push(offset);
+            this.zoneOffsets[slot] = CollisionEngine.UNALLOCATED;
+            this.allocatedZones--;
+        }
     }
 
     isZoneAllocated(x: number, z: number, y: number): boolean {
-        return this.zones.has(CollisionEngine.zoneIndex(x, z, y));
+        return this.zoneOffset(x, z, y) !== CollisionEngine.UNALLOCATED;
     }
 
     get(x: number, z: number, y: number): number {
-        const zone = this.zones.get(CollisionEngine.zoneIndex(x, z, y));
-        return zone ? zone[CollisionEngine.tileIndex(x, z)] : CollisionFlag.NULL;
+        const offset = this.zoneOffset(x, z, y);
+        return offset === CollisionEngine.UNALLOCATED ? CollisionFlag.NULL : this.chunks[offset >> CollisionEngine.CHUNK_SHIFT][CollisionEngine.flagIndex(offset, x, z)];
     }
 
     isFlagged(x: number, z: number, y: number, masks: number): boolean {
-        const zone = this.zones.get(CollisionEngine.zoneIndex(x, z, y));
-        return !!zone && (zone[CollisionEngine.tileIndex(x, z)] & masks) !== CollisionFlag.OPEN;
+        const offset = this.zoneOffset(x, z, y);
+        return offset !== CollisionEngine.UNALLOCATED && (this.chunks[offset >> CollisionEngine.CHUNK_SHIFT][CollisionEngine.flagIndex(offset, x, z)] & masks) !== CollisionFlag.OPEN;
     }
 
     set(x: number, z: number, y: number, mask: number): void {
-        const value = mask >>> 0;
-        const zoneIndex = CollisionEngine.zoneIndex(x, z, y);
-        // writing 0 into an empty zone changes nothing, so it only has to allocate
-        const zone = value === 0 ? this.allocateIfAbsentByIndex(zoneIndex) : this.writableZoneByIndex(zoneIndex);
-        if (zone !== CollisionEngine.EMPTY_ZONE) {
-            zone[CollisionEngine.tileIndex(x, z)] = value;
-        }
+        const offset = this.allocateZoneIfAbsent(x, z, y);
+        this.chunks[offset >> CollisionEngine.CHUNK_SHIFT][CollisionEngine.flagIndex(offset, x, z)] = mask;
     }
 
     add(x: number, z: number, y: number, mask: number): void {
-        const zoneIndex = CollisionEngine.zoneIndex(x, z, y);
-        if (mask >>> 0 === 0) {
-            // OR-ing zero cannot set a bit; just record that the zone exists
-            this.allocateIfAbsentByIndex(zoneIndex);
-            return;
-        }
-
-        const zone = this.writableZoneByIndex(zoneIndex);
-        const tile = CollisionEngine.tileIndex(x, z);
-        zone[tile] = (zone[tile] | mask) >>> 0;
+        const offset = this.allocateZoneIfAbsent(x, z, y);
+        this.chunks[offset >> CollisionEngine.CHUNK_SHIFT][CollisionEngine.flagIndex(offset, x, z)] |= mask;
     }
 
     remove(x: number, z: number, y: number, mask: number): void {
-        const zone = this.allocateIfAbsentByIndex(CollisionEngine.zoneIndex(x, z, y));
-        if (zone === CollisionEngine.EMPTY_ZONE) {
-            // every tile is already 0, so clearing bits is a no-op
-            return;
-        }
-
-        const tile = CollisionEngine.tileIndex(x, z);
-        zone[tile] = (zone[tile] & ~mask) >>> 0;
+        const offset = this.allocateZoneIfAbsent(x, z, y);
+        this.chunks[offset >> CollisionEngine.CHUNK_SHIFT][CollisionEngine.flagIndex(offset, x, z)] &= ~mask;
     }
 
     changeFloor(x: number, z: number, y: number, add: boolean): void {
@@ -172,7 +177,7 @@ export default class CollisionEngine {
     }
 
     zoneCount(): number {
-        return this.zones.size;
+        return this.allocatedZones;
     }
 
     private changeSquare(x: number, z: number, y: number, size: number, mask: number, add: boolean): void {
