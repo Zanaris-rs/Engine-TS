@@ -22,6 +22,7 @@ import { setupRoutes } from '#/server/setup/SetupRoutes.js';
 import WSClientSocket from '#/server/ws/WSClientSocket.js';
 
 import Environment from '#/util/Environment.js';
+import { requestShutdown } from '#/util/Shutdown.js';
 import { tryParseInt } from '#/util/TryParse.js';
 
 function resolveContentPath(name: string): string | null {
@@ -63,6 +64,8 @@ function resolveTrustProxy(value: string): boolean | string {
     return trimmed;
 }
 
+// the fleet sits behind Caddy on loopback, so it needs 'loopback' here for req.ip
+// (and with it the per-address login limits) to be the player rather than Caddy
 const fastify = Fastify({
     trustProxy: resolveTrustProxy(Environment.web.trustProxy)
     // logger: true
@@ -167,6 +170,23 @@ fastify.get<{ Querystring: { plugin?: string; lowmem?: string } }>('/rs2.cgi', a
             lowmem
         });
     }
+});
+
+// public world info, consumed by the world-select website
+
+fastify.get('/world.json', async (_req, reply) => {
+    reply.header('Access-Control-Allow-Origin', '*');
+    reply.header('Cache-Control', 'public, max-age=10');
+    return {
+        // The public world number, not the protocol node id. node.id is
+        // 10-based because the client renders a friend's world as
+        // "World-" + (nodeId - 9), while this endpoint, the wN hostnames and
+        // the world-select site all key off 1, 2, ...
+        id: Environment.node.id - 9,
+        members: Environment.node.members,
+        players: World.getTotalPlayers(),
+        maxPlayers: Environment.node.maxConnected
+    };
 });
 
 // cache routes
@@ -316,7 +336,7 @@ fastify.register(FastifyStatic, {
 });
 
 export async function startWeb() {
-    await fastify.listen({ port: Environment.web.port, host: '0.0.0.0' });
+    await fastify.listen({ port: Environment.web.port, host: Environment.web.host });
 }
 
 // management routes
@@ -337,6 +357,17 @@ management.get('/prometheus', async (_req, reply) => {
 
 management.register(setupRoutes, { running: true });
 
+// The kit's single player stops its world this way: loopback only, like the
+// rest of the management surface, and the same path as a signal, so saves flush.
+management.post('/shutdown', async (_req, reply) => {
+    const accepted = requestShutdown(() => World.rebootTimer(0));
+    reply.status(202);
+    return { stopping: true, alreadyStopping: !accepted };
+});
+
 export async function startManagementWeb() {
-    await management.listen({ port: Environment.web.managementPort, host: '0.0.0.0' });
+    // loopback only: this server is not behind Caddy and bootstrap.sh sets no
+    // host firewall, so reach it with `ssh -L 8898:localhost:8898` like the rest
+    // of the fleet's admin surface
+    await management.listen({ port: Environment.web.managementPort, host: '127.0.0.1' });
 }

@@ -11,7 +11,7 @@
 const advanced = [
     ['Players and accounts', [
         ['node.autoSubscribeMembers', 'bool', 'Give every account membership', 'On a members world, free accounts are upgraded when they log in. When off, they are turned away.'],
-        ['website.registration', 'bool', 'Only allow accounts made on a website', 'When off, a new account is created the first time someone logs in.'],
+        ['account.autoCreate', 'bool', 'Create accounts on first login', 'When off, accounts must already exist (made on a website or with npm run account).'],
         ['node.profile', 'text', 'Save folder name', 'Characters are kept in data/players under this name.'],
         ['node.hopTime', 'number', 'World switch delay (milliseconds)', 'How long players wait before logging in to a different world.'],
         ['node.rateLimitAddressLogin', 'number', 'Login attempts per connection', 'Only applies when developer mode is off. 0 means no limit.'],

@@ -69,7 +69,7 @@ export default class TcpServer {
 
         return new Promise((resolve, reject) => {
             this.tcp.once('error', reject);
-            this.tcp.listen(Environment.node.port, '0.0.0.0', () => resolve());
+            this.tcp.listen(Environment.node.port, Environment.node.host, () => resolve());
         });
     }
 }

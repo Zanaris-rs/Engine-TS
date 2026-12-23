@@ -3,6 +3,7 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 
 import { CompiledQuery, type DatabaseConnection, type Driver, type QueryResult } from 'kysely';
 
+import { toSqlDateTime } from '#/db/DateFormat.js';
 import { printException } from '#/util/Logger.js';
 
 import type { NodeSqliteDialectConfig } from './NodeSqliteDialectConfig.js';
@@ -17,8 +18,27 @@ function isSqliteBusyError(err: unknown): err is NodeSqliteError {
     return typeof err === 'object' && err !== null && (err as NodeSqliteError).code === 'ERR_SQLITE_ERROR' && (err as NodeSqliteError).errcode === 5;
 }
 
-function bindParameters(parameters: readonly unknown[]): SQLInputValue[] {
-    return parameters as SQLInputValue[];
+/**
+ * `node:sqlite` binds null, number, bigint, string and Uint8Array and throws on
+ * anything else. Kysely happily hands us booleans and Dates (the shared schema
+ * types describe both), so coerce them here rather than at every call site.
+ */
+export function bindParameters(parameters: readonly unknown[]): SQLInputValue[] {
+    const bind: SQLInputValue[] = new Array(parameters.length);
+
+    for (let i = 0; i < parameters.length; i++) {
+        const value = parameters[i];
+
+        if (typeof value === 'boolean') {
+            bind[i] = value ? 1 : 0;
+        } else if (value instanceof Date) {
+            bind[i] = toSqlDateTime(value);
+        } else {
+            bind[i] = value as SQLInputValue;
+        }
+    }
+
+    return bind;
 }
 
 export class NodeSqliteDriver implements Driver {
@@ -78,7 +98,8 @@ class NodeSqliteConnection implements DatabaseConnection {
     }
 
     async executeQuery<O>(compiledQuery: CompiledQuery): Promise<QueryResult<O>> {
-        let failure: unknown;
+        let lastError: unknown;
+
         for (let retry = 0; retry < 3; retry++) {
             try {
                 const { sql, parameters } = compiledQuery;
@@ -99,7 +120,7 @@ class NodeSqliteConnection implements DatabaseConnection {
                     rows: []
                 };
             } catch (err) {
-                failure = err;
+                lastError = err;
                 if (!isSqliteBusyError(err)) {
                     break;
                 }
@@ -107,12 +128,10 @@ class NodeSqliteConnection implements DatabaseConnection {
             }
         }
 
-        printException(`Query failed (${compiledQuery.sql})`, failure);
-        return {
-            insertId: 0n,
-            numAffectedRows: 0n,
-            rows: []
-        };
+        // an empty result reads as "no rows" to the caller, which produces wrong
+        // answers (e.g. "no such account") instead of a retryable failure
+        printException(`Query failed (${compiledQuery.sql})`, lastError);
+        throw lastError;
     }
 
     async *streamQuery<R>(compiledQuery: CompiledQuery): AsyncIterableIterator<QueryResult<R>> {

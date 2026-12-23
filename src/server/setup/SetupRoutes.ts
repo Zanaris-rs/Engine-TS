@@ -6,6 +6,7 @@ import path from 'path';
 import type { FastifyInstance } from 'fastify';
 import { createConnection } from 'mysql2/promise';
 
+import Environment from '#/util/Environment.js';
 import { printInfo } from '#/util/Logger.js';
 import { createDefaultWorldConfig, getDatabaseUrl, loadWorldConfig, normalizeWorldConfig, saveWorldConfig, validateWorldConfig, type WorldConfig } from '#/util/WorldConfig.js';
 
@@ -100,6 +101,13 @@ export async function setupRoutes(fastify: FastifyInstance, options: SetupOption
     });
 
     fastify.put('/setup/config', async (req, reply) => {
+        // this rewrites world.json wholesale, and node.production: false grants
+        // every player staffmodlevel 4 on the next restart - destructive commands
+        // included. On a running production world it is not an admin API.
+        if (options.running && Environment.node.production) {
+            return reply.status(403).send({ error: 'Editing the config over HTTP is disabled in production.' });
+        }
+
         const config = normalizeWorldConfig(req.body);
         const errors = validateWorldConfig(config);
 
@@ -110,7 +118,9 @@ export async function setupRoutes(fastify: FastifyInstance, options: SetupOption
         const usesServices = config.login.enabled || config.friend.enabled || config.logger.enabled;
         const isLocalDatabase = config.db.backend === 'sqlite' || config.db.host.trim().toLowerCase() === 'localhost';
 
-        if (config.easyStartup || (usesServices && isLocalDatabase)) {
+        // postgres is never migrated from here: 000_init creates roles and grants,
+        // so it is run deliberately with `npm run postgres:migrate`
+        if (config.db.backend !== 'postgres' && (config.easyStartup || (usesServices && isLocalDatabase))) {
             try {
                 await migrateDatabase(config);
             } catch (err) {

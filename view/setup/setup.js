@@ -43,7 +43,8 @@ function setType(type) {
 
     config.easyStartup = type !== 'solo';
     config.db.backend = type === 'multi' ? 'mysql' : 'sqlite';
-    config.website.registration = type === 'solo';
+    // the login service is off for solo, so this only matters for the other two
+    config.account.autoCreate = type !== 'solo';
     setDeveloper(type === 'solo');
 
     if (type === 'multi' && config.db.user === defaults.db.user && config.db.pass === defaults.db.pass) {
