@@ -17,12 +17,13 @@ import NullClientSocket from '#/server/NullClientSocket.js';
 
 import { LoggerEventType } from '#/server/logger/LoggerEventType.js';
 
+import { setupRoutes } from '#/server/setup/SetupRoutes.js';
+
 import WSClientSocket from '#/server/ws/WSClientSocket.js';
 
 import Environment from '#/util/Environment.js';
 import { requestShutdown } from '#/util/Shutdown.js';
 import { tryParseInt } from '#/util/TryParse.js';
-import { createDefaultWorldConfig, loadWorldConfig, normalizeWorldConfig, saveWorldConfig } from '#/util/WorldConfig.js';
 
 function resolveContentPath(name: string): string | null {
     let decodedName: string;
@@ -51,8 +52,24 @@ function fileExists(filePath: string): boolean {
     }
 }
 
-// behind the reverse proxy, so req.ip resolves the real client address
-const fastify = Fastify({ trustProxy: 'loopback' });
+// empty = ignore forwarded headers, 'true' = trust any proxy, otherwise a comma-separated list of proxy IPs/CIDRs
+function resolveTrustProxy(value: string): boolean | string {
+    const trimmed = value.trim();
+    if (trimmed.length === 0 || trimmed === 'false') {
+        return false;
+    } else if (trimmed === 'true') {
+        return true;
+    }
+
+    return trimmed;
+}
+
+// the fleet sits behind Caddy on loopback, so it needs 'loopback' here for req.ip
+// (and with it the per-address login limits) to be the player rather than Caddy
+const fastify = Fastify({
+    trustProxy: resolveTrustProxy(Environment.web.trustProxy)
+    // logger: true
+});
 
 fastify.register(FastifyView, {
     engine: {
@@ -97,7 +114,7 @@ fastify.route({
                     socket.terminate();
                 }
             },
-            req.ip
+            req.ip ?? 'unknown'
         );
 
         socket.on('message', (message: Buffer<ArrayBufferLike>) => {
@@ -338,35 +355,7 @@ management.get('/prometheus', async (_req, reply) => {
     return register.metrics();
 });
 
-management.get('/setup', async (_req, reply) => {
-    return reply.viewAsync('setup.ejs');
-});
-
-management.get('/setup/config', async () => {
-    return {
-        config: loadWorldConfig(),
-        defaults: createDefaultWorldConfig(),
-        path: 'data/config/world.json'
-    };
-});
-
-management.put('/setup/config', async (req, reply) => {
-    // this endpoint rewrites world.json wholesale, and node.production: false
-    // grants every player staffmodlevel 4 on the next restart - destructive
-    // commands included. It is a dev convenience, not an admin API.
-    if (Environment.node.production) {
-        reply.status(403);
-        return { error: 'Editing the config over HTTP is disabled in production.' };
-    }
-
-    const config = normalizeWorldConfig(req.body);
-    saveWorldConfig(config);
-
-    return {
-        config,
-        restartRequired: true
-    };
-});
+management.register(setupRoutes, { running: true });
 
 // The kit's single player stops its world this way: loopback only, like the
 // rest of the management surface, and the same path as a signal, so saves flush.

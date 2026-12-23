@@ -8,7 +8,7 @@ import { INTERNAL_MAX_PAYLOAD } from '#/server/InternalClient.js';
 import { ChatModePrivate } from '#/engine/entity/ChatModes.js';
 import Environment from '#/util/Environment.js';
 import { fromBase37 } from '#/util/JString.js';
-import { printInfo } from '#/util/Logger.js';
+import { printError, printException, printInfo } from '#/util/Logger.js';
 
 // TODO make this configurable (or at least source it from somewhere common)
 const WORLD_PLAYER_LIMIT = 2000;
@@ -45,7 +45,6 @@ export class FriendServer {
 
                     if (type === FriendsClientOpcodes.WORLD_CONNECT) {
                         if (world !== null) {
-                            // console.error('[Friends]: Received WORLD_CONNECT after already connected');
                             return;
                         }
 
@@ -54,28 +53,22 @@ export class FriendServer {
 
                         if (profile === undefined || profile !== this.profile) {
                             socket.close();
-                            console.error(`[Friends]: World ${world} tried to connect with incorrect profile: ${profile}`);
+                            printError(`[Friends]: World ${world} tried to connect with incorrect profile: ${profile}`);
                             return;
                         }
 
                         this.initializeWorld(world, socket);
-
-                        // printDebug(`[Friends]: World ${world} connected`);
                     } else if (type === FriendsClientOpcodes.PLAYER_LOGIN) {
                         if (world === null) {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Received PLAYER_LOGIN before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
                         let privateChat: ChatModePrivate = message.privateChat;
 
                         if (privateChat !== 0 && privateChat !== 1 && privateChat !== 2) {
-                            // console.error(`[Friends]: Player ${fromBase37(username37)} tried to log in with invalid private chat setting ${privateChat}`);
                             privateChat = ChatModePrivate.ON;
                         }
 
@@ -84,11 +77,8 @@ export class FriendServer {
 
                         if (!(await this.repository.register(world, username37, privateChat, message.staffLvl))) {
                             // TODO handle this better?
-                            // console.error(`[Friends]: World ${world} is full`);
                             return;
                         }
-
-                        // printDebug(`[Friends]: Player ${fromBase37(username37)} (${privateChat}) logged in to world ${world}`);
 
                         // notify the player who just logged in about their friends
                         // we can use `socket` here because we know the player is connected to this world
@@ -102,15 +92,9 @@ export class FriendServer {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Received PLAYER_LOGOUT before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
-                        const _username = fromBase37(username37);
-
-                        // printDebug(`[Friends]: Player ${username} logged out of world ${world}`);
 
                         // remove player from previous world, if any
                         this.repository.unregister(username37);
@@ -121,21 +105,14 @@ export class FriendServer {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Received PLAYER_CHAT_SETMODE before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
-                        const _username = fromBase37(username37);
                         let privateChat: ChatModePrivate = message.privateChat;
 
                         if (privateChat !== 0 && privateChat !== 1 && privateChat !== 2) {
-                            // console.error(`[Friends]: Player ${fromBase37(username37)} tried to set chatmode to invalid private chat setting ${privateChat}`);
                             privateChat = ChatModePrivate.ON;
                         }
-
-                        // printDebug(`[Friends]: Player ${username} set chat mode to ${privateChat}`);
 
                         this.repository.setChatMode(username37, privateChat);
                         await this.broadcastWorldToFollowers(username37);
@@ -144,9 +121,6 @@ export class FriendServer {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Received FRIENDLIST_ADD before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
@@ -164,9 +138,6 @@ export class FriendServer {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Received FRIENDLIST_DEL before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
@@ -181,9 +152,6 @@ export class FriendServer {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Received IGNORELIST_ADD before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
@@ -198,9 +166,6 @@ export class FriendServer {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Received IGNORELIST_DEL before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
@@ -215,9 +180,6 @@ export class FriendServer {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Recieved PRIVATE_MESSAGE before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
@@ -352,10 +314,10 @@ export class FriendServer {
                             );
                         }
                     } else {
-                        console.error(`[Friend]: Unknown message type=${type}`);
+                        printError(`[Friends]: Unknown message type=${type}`);
                     }
                 } catch (err) {
-                    console.error(err);
+                    printException('[Friends]: Failed to handle message', err);
                 }
             });
 

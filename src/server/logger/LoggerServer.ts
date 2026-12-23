@@ -7,7 +7,7 @@ import { WealthTransactionEvent } from '#/engine/entity/tracking/WealthEvent.js'
 import { INTERNAL_MAX_PAYLOAD } from '#/server/InternalClient.js';
 import type { EvidenceBeginMessage, EvidenceEndMessage, EvidenceMessage, ReportEvidenceMessage } from '#/server/logger/index.d.js';
 import Environment from '#/util/Environment.js';
-import { printInfo } from '#/util/Logger.js';
+import { printException, printInfo } from '#/util/Logger.js';
 
 /**
  * How far back a report reaches for the offender's own chat. The friend server
@@ -135,7 +135,7 @@ export default class LoggerServer {
                         }
                     }
                 } catch (err) {
-                    console.error(err);
+                    printException('[Logger]: Failed to handle message', err);
                 }
             });
 

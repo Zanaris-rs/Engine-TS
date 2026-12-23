@@ -9,7 +9,7 @@ export class FriendClient extends InternalClient {
     profile: string;
 
     constructor(nodeId: number) {
-        super(Environment.friend.host, Environment.friend.port);
+        super('friend', Environment.friend.host, Environment.friend.port);
 
         this.nodeId = nodeId;
         this.profile = Environment.node.profile;

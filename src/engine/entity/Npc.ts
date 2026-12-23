@@ -36,7 +36,7 @@ import ScriptState from '#/engine/script/ScriptState.js';
 import ServerTriggerType from '#/engine/script/ServerTriggerType.js';
 import World from '#/engine/World.js';
 import LinkList from '#/datastruct/LinkList.js';
-import { printError } from '#/util/Logger.js';
+import { printException } from '#/util/Logger.js';
 
 export default class Npc extends PathingEntity {
     // constructor properties
@@ -72,7 +72,7 @@ export default class Npc extends PathingEntity {
 
     stuckCounter: number = 0;
 
-    heroPoints: HeroPoints = new HeroPoints(16); // be sure to reset when stats are recovered/reset
+    heroPoints: HeroPoints | null = null; // be sure to reset when stats are recovered/reset
 
     constructor(level: number, x: number, z: number, width: number, length: number, lifecycle: EntityLifeCycle, nid: number, type: number, blockWalk: BlockWalk) {
         super(level, x, z, width, length, lifecycle, blockWalk, MoveStrategy.NAIVE, NpcInfoProt.FACE_COORD, NpcInfoProt.FACE_ENTITY);
@@ -143,8 +143,7 @@ export default class Npc extends PathingEntity {
             } catch (err) {
                 // there was an error adding or removing them, try again next tick...
                 // ex: server is full on npc IDs (did we have a leak somewhere?) and we don't want to re-use the last ID (syncing related)
-                printError(`[World] NPC type:${this.type} lifecycle:${this.lifecycle} ID:${this.nid}`);
-                console.error(err);
+                printException(`Failed to respawn or despawn NPC ${NpcType.get(this.type).debugname ?? this.type} (nid ${this.nid})`, err);
                 this.setLifeCycle(1);
             }
         }
@@ -298,7 +297,7 @@ export default class Npc extends PathingEntity {
                 this.levels[index] = level;
                 this.baseLevels[index] = level;
             }
-            this.heroPoints.clear();
+            this.heroPoints = null;
             this.queue.clear();
             this.activeScript = null;
             this.delayed = false;
@@ -651,9 +650,6 @@ export default class Npc extends PathingEntity {
 
     public targetWithinMaxRange(): boolean {
         if (!this.target) {
-            return true;
-        }
-        if (this.targetOp === NpcMode.PLAYERFOLLOW) {
             return true;
         }
         const type = NpcType.get(this.type);

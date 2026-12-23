@@ -64,7 +64,7 @@ function buildSave(version: number, invs: BuiltInv[], { magic = SAV_MAGIC, varps
     for (let i = 0; i < varps.length; i++) {
         if (version >= 7) {
             buf.p2(i);
-            buf.pVarInt(varps[i]);
+            buf.pvarint(varps[i]);
         } else {
             buf.p4(varps[i]);
         }

@@ -12,8 +12,6 @@ import BigInteger = forge.jsbn.BigInteger;
 
 export default class Packet extends DoublyLinkable {
     private static readonly CRC32_POLYNOMIAL: number = 0xedb88320;
-    // V8's ConsString::kMinLength - below this, `+=` produces a flat string.
-    private static readonly FLAT_STRING_MAX: number = 13;
 
     private static readonly crctable: Int32Array = new Int32Array(256);
     static readonly bitmask: Uint32Array = new Uint32Array(33);
@@ -71,7 +69,7 @@ export default class Packet extends DoublyLinkable {
 
     // runtime
     pos: number = 0;
-    bitPos: number = 0;
+    bitpos: number = 0;
 
     constructor(src: Uint8Array | null) {
         if (!src) {
@@ -207,6 +205,7 @@ export default class Packet extends DoublyLinkable {
         return this.view.getUint8(this.pos++);
     }
 
+    // "byte" (signed)
     g1b(): number {
         return this.view.getInt8(this.pos++);
     }
@@ -217,7 +216,8 @@ export default class Packet extends DoublyLinkable {
         return result;
     }
 
-    g2s(): number {
+    // "byte" (signed)
+    g2b(): number {
         const result: number = this.view.getInt16(this.pos);
         this.pos += 2;
         return result;
@@ -262,63 +262,25 @@ export default class Packet extends DoublyLinkable {
         return this.g1() === 1;
     }
 
-    gjstr(terminator: number = 10): string {
-        const data: Uint8Array = this.data;
-        const length: number = data.length;
-        const start: number = this.pos;
-
-        if (start >= length) {
-            // the old per-character loop called getUint8() before testing anything,
-            // so an out-of-range read threw here. Keep throwing the same RangeError.
-            this.view.getUint8(start);
+    // for whatever reason, not jstr like the put version
+    gstr(terminator: number = 10): string {
+        const start = this.pos;
+        let end = this.data.indexOf(terminator, start);
+        if (end === -1) {
+            end = this.data.length - 1;
         }
-
-        let end: number = start;
-        while (end < length && data[end] !== terminator) {
-            end++;
-        }
-
-        if (end < length) {
-            // terminator found: consume it, exclude it from the string
-            this.pos = end + 1;
-        } else {
-            // no terminator before end-of-buffer. The old loop read the final byte,
-            // failed its `this.pos < length` guard and returned *without* appending
-            // it, so the last byte is deliberately dropped.
-            this.pos = length;
-            end = length - 1;
-        }
-
-        const size: number = end - start;
-        if (size <= 0) {
-            return '';
-        }
-
-        if (size < Packet.FLAT_STRING_MAX) {
-            // V8 only builds a ConsString at >= 13 characters, so short concatenation
-            // stays flat - and beats the Buffer wrapper's fixed cost at this size.
-            let str: string = '';
-            for (let i: number = start; i < end; i++) {
-                str += String.fromCharCode(data[i]);
-            }
-            return str;
-        }
-
-        // One-shot decode into a flat string. Building this per-character instead
-        // costs ~24 bytes of ConsString per character rather than ~1.
-        //
-        // This MUST stay Buffer's 'latin1' (byte === code point, matching
-        // String.fromCharCode and pjstr's charCodeAt). TextDecoder('latin1') is NOT
-        // latin1: the Encoding spec aliases that label to windows-1252, which remaps
-        // 0x80-0x9f (0x80 -> U+20AC), silently corrupting strings and breaking the
-        // gjstr/pjstr round-trip.
-        return Buffer.from(data.buffer, data.byteOffset + start, size).toString('latin1');
+        this.pos = end + 1;
+        return Buffer.from(this.data.buffer, this.data.byteOffset + start, end - start).toString('latin1');
     }
 
+    // "smart": -64 to 63, -16384 to 16383
+    // would make more sense if s-suffix meant signed but an unstripped Packet.java shows this is correct
     gsmart(): number {
         return this.view.getUint8(this.pos) < 0x80 ? this.g1() - 0x40 : this.g2() - 0xc000;
     }
 
+    // "smart" s... (size? short?): 0 to 127, 0 to 32767
+    // would make more sense if s-suffix meant signed but an unstripped Packet.java shows this is correct
     gsmarts(): number {
         return this.view.getUint8(this.pos) < 0x80 ? this.g1() : this.g2() - 0x8000;
     }
@@ -328,7 +290,7 @@ export default class Packet extends DoublyLinkable {
         this.pos += length;
     }
 
-    gVarInt(): number {
+    gvarint(): number {
         let byte = this.view.getUint8(this.pos++);
         let result = 0;
 
@@ -390,7 +352,7 @@ export default class Packet extends DoublyLinkable {
 
     pdata(src: Uint8Array, offset: number, length: number): void {
         this.data.set(src.subarray(offset, offset + length), this.pos);
-        this.pos += length - offset;
+        this.pos += length;
     }
 
     psize4(size: number): void {
@@ -405,27 +367,27 @@ export default class Packet extends DoublyLinkable {
         this.view.setUint8(this.pos - size - 1, size);
     }
 
-    psmarts(value: number): void {
+    psmart(value: number): void {
         if (value < 64 && value >= -64) {
             this.p1(value + 64);
         } else if (value < 16384 && value >= -16384) {
             this.p2(value + 0xc000);
         } else {
-            throw new Error('Error psmarts out of range: ' + value);
+            throw new Error('Error psmart out of range: ' + value);
         }
     }
 
-    psmart(value: number): void {
+    psmarts(value: number): void {
         if (value >= 0 && value < 128) {
             this.p1(value);
         } else if (value >= 0 && value < 32768) {
             this.p2(value + 0x8000);
         } else {
-            throw new Error('Error psmart out of range: ' + value);
+            throw new Error('Error psmarts out of range: ' + value);
         }
     }
 
-    pVarInt(value: number) {
+    pvarint(value: number) {
         if ((value & 0xffffff80) != 0) {
             if ((value & 0xffffc000) != 0) {
                 if ((value & 0xffe00000) != 0) {
@@ -445,19 +407,19 @@ export default class Packet extends DoublyLinkable {
         this.view.setUint8(this.pos++, value & 0x7f);
     }
 
-    bitStart(): void {
-        this.bitPos = this.pos << 3;
+    gbitstart(): void {
+        this.bitpos = this.pos << 3;
     }
 
-    bitEnd(): void {
-        this.pos = (this.bitPos + 7) >>> 3;
+    gbitend(): void {
+        this.pos = (this.bitpos + 7) >>> 3;
     }
 
-    gBit(n: number): number {
-        let bytePos: number = this.bitPos >>> 3;
-        let remaining: number = 8 - (this.bitPos & 7);
+    gbit(n: number): number {
+        let bytePos: number = this.bitpos >>> 3;
+        let remaining: number = 8 - (this.bitpos & 7);
         let value: number = 0;
-        this.bitPos += n;
+        this.bitpos += n;
 
         for (; n > remaining; remaining = 8) {
             value += (this.view.getUint8(bytePos++) & Packet.bitmask[remaining]) << (n - remaining);
@@ -473,9 +435,9 @@ export default class Packet extends DoublyLinkable {
         return value;
     }
 
-    pBit(n: number, value: number): void {
-        const pos: number = this.bitPos;
-        this.bitPos += n;
+    pbit(n: number, value: number): void {
+        const pos: number = this.bitpos;
+        this.bitpos += n;
         let bytePos: number = pos >>> 3;
         let remaining: number = 8 - (pos & 7);
 

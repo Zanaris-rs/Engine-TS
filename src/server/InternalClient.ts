@@ -1,6 +1,7 @@
 import { WebSocket } from 'ws';
 
 import WsSyncReq from '#3rdparty/ws-sync/ws-sync.js';
+import { printException, printInfo, printWarning } from '#/util/Logger.js';
 
 /**
  * The most one message of the internal protocol may be, in bytes.
@@ -28,8 +29,10 @@ export default class InternalClient {
     protected ws: WebSocket | null = null;
     protected wsr: WsSyncReq | null = null;
 
+    private name: string;
     private host: string;
     private port: number;
+    private online: boolean | null = null;
 
     /**
      * The connect in progress, if any.
@@ -43,9 +46,25 @@ export default class InternalClient {
      */
     private connecting: Promise<void> | null = null;
 
-    constructor(host: string, port: number) {
+    constructor(name: string, host: string, port: number) {
+        this.name = name;
         this.host = host;
         this.port = port;
+    }
+
+    private setOnline(online: boolean): void {
+        if (this.online === online) {
+            return;
+        }
+
+        if (online) {
+            printInfo(`Connected to ${this.name} server`);
+        } else if (this.online === null) {
+            printWarning(`Could not reach ${this.name} server at ${this.host}:${this.port}`);
+        } else {
+            printWarning(`Lost connection to ${this.name} server`);
+        }
+        this.online = online;
     }
 
     async connect(): Promise<void> {
@@ -73,6 +92,7 @@ export default class InternalClient {
 
                 this.ws = null;
                 this.wsr = null;
+                this.setOnline(false);
                 res();
             }, 10000);
 
@@ -81,6 +101,7 @@ export default class InternalClient {
 
                 this.ws = null;
                 this.wsr = null;
+                this.setOnline(false);
                 res();
             });
 
@@ -89,6 +110,7 @@ export default class InternalClient {
 
                 this.ws = null;
                 this.wsr = null;
+                this.setOnline(false);
                 res();
             });
 
@@ -96,6 +118,7 @@ export default class InternalClient {
                 clearTimeout(timeout);
 
                 this.wsr = new WsSyncReq(this.ws);
+                this.setOnline(true);
                 res();
             });
 
@@ -105,7 +128,7 @@ export default class InternalClient {
 
                     this.messageHandlers.forEach(fn => fn(message.type, message));
                 } catch (err) {
-                    console.error(err);
+                    printException(`Failed to handle message from ${this.name} server`, err);
                 }
             });
         });

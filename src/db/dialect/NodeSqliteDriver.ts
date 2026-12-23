@@ -4,6 +4,7 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { CompiledQuery, type DatabaseConnection, type Driver, type QueryResult } from 'kysely';
 
 import { toSqlDateTime } from '#/db/DateFormat.js';
+import { printException } from '#/util/Logger.js';
 
 import type { NodeSqliteDialectConfig } from './NodeSqliteDialectConfig.js';
 
@@ -15,10 +16,6 @@ type NodeSqliteError = Error & {
 
 function isSqliteBusyError(err: unknown): err is NodeSqliteError {
     return typeof err === 'object' && err !== null && (err as NodeSqliteError).code === 'ERR_SQLITE_ERROR' && (err as NodeSqliteError).errcode === 5;
-}
-
-function isSqliteError(err: unknown): err is NodeSqliteError {
-    return typeof err === 'object' && err !== null && (err as NodeSqliteError).code === 'ERR_SQLITE_ERROR';
 }
 
 /**
@@ -124,23 +121,16 @@ class NodeSqliteConnection implements DatabaseConnection {
                 };
             } catch (err) {
                 lastError = err;
-
-                if (isSqliteBusyError(err)) {
-                    await sleep(100);
-                    continue;
-                } else if (isSqliteError(err)) {
-                    console.error(err.message);
-                    break;
-                } else {
-                    console.error(err);
+                if (!isSqliteBusyError(err)) {
                     break;
                 }
+                await sleep(100);
             }
         }
 
         // an empty result reads as "no rows" to the caller, which produces wrong
         // answers (e.g. "no such account") instead of a retryable failure
-        console.warn('executeQuery failed');
+        printException(`Query failed (${compiledQuery.sql})`, lastError);
         throw lastError;
     }
 
