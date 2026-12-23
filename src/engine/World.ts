@@ -1,11 +1,11 @@
 // stdlib
+import { randomInt, randomUUID } from 'crypto';
 import fs from 'fs';
 import { Worker } from 'worker_threads';
 
 // deps
 import * as rsbuf from '#/network/rsbuf/index.js';
 import { PlayerInfoProt } from '#/network/rsbuf/index.js';
-import kleur from 'kleur';
 import forge from 'node-forge';
 import { TTLCache } from '@isaacs/ttlcache';
 
@@ -32,6 +32,7 @@ import VarNpcType from '#/cache/config/VarNpcType.js';
 import VarPlayerType from '#/cache/config/VarPlayerType.js';
 import VarSharedType from '#/cache/config/VarSharedType.js';
 import { CrcBuffer32, makeCrcs } from '#/cache/CrcTable.js';
+import Midi from '#/cache/midi/Midi.js';
 import WordEnc from '#/cache/wordenc/WordEnc.js';
 import { BlockWalk } from '#/engine/entity/BlockWalk.js';
 import { EntityLifeCycle } from '#/engine/entity/EntityLifeCycle.js';
@@ -47,8 +48,11 @@ import { NpcStat } from '#/engine/entity/NpcStat.js';
 import Obj from '#/engine/entity/Obj.js';
 import Player from '#/engine/entity/Player.js';
 import { PlayerLoading } from '#/engine/entity/PlayerLoading.js';
-import { EntityQueueState, PlayerQueueType } from '#/engine/entity/PlayerQueueRequest.js';
+import { PlayerQueueType } from '#/engine/entity/PlayerQueueRequest.js';
 import { PlayerStat } from '#/engine/entity/PlayerStat.js';
+import type { InputChunk } from '#/engine/entity/tracking/InputRing.js';
+import type { InputCapture } from '#/engine/entity/tracking/InputTracking.js';
+import type { AdventureBatch } from '#/engine/entity/tracking/AdventureEvent.js';
 import { SessionLog } from '#/engine/entity/tracking/SessionLog.js';
 import { WealthTransactionEvent, WealthEvent } from '#/engine/entity/tracking/WealthEvent.js';
 import GameMap, { changeLocCollision, changeNpcCollision, changeBlockCollision, changePlayerOccCollision } from '#/engine/GameMap.js';
@@ -68,7 +72,7 @@ import UpdateFriendList from '#/network/game/server/model/UpdateFriendList.js';
 import UpdateIgnoreList from '#/network/game/server/model/UpdateIgnoreList.js';
 import UpdateRebootTimer from '#/network/game/server/model/UpdateRebootTimer.js';
 import ClientSocket from '#/server/ClientSocket.js';
-import { FriendsServerOpcodes } from '#/server/friend/FriendServer.js';
+import { FriendsServerOpcodes } from '#/server/friend/FriendOpcodes.js';
 import { FriendThreadMessage } from '#/server/friend/FriendThread.js';
 import { LoggerEventType } from '#/server/logger/LoggerEventType.js';
 import { filteredEventTypes, groupedEventTypes } from '#/server/logger/WealthEventType.js';
@@ -90,28 +94,55 @@ import {
     trackSessionEventsPublished
 } from '#/server/Metrics.js';
 import Environment from '#/util/Environment.js';
+import type { MapChange } from '#tools/pack/core/Packer.js';
 import { fromBase37, toBase37, toSafeName } from '#/util/JString.js';
 import LinkList from '#/datastruct/LinkList.js';
-import { printDebug, printError, printInfo } from '#/util/Logger.js';
+import { printDebug, printError, printException, printInfo, printWarning } from '#/util/Logger.js';
 import OnDemand from './OnDemand.js';
 import { ObjDelayedRequest } from './entity/ObjDelayedRequest.js';
 import DbTableIndex from '#/cache/config/DbTableIndex.js';
 import VarBitType from '#/cache/config/VarBitType.js';
 import FriendlistLoaded from '#/network/game/server/model/FriendlistLoaded.js';
 import HashTable from '#/datastruct/HashTable.js';
-import Midi from '#/cache/midi/Midi.js';
+import { WorldQueue } from '#/engine/WorldQueue.js';
 
 const priv = forge.pki.privateKeyFromPem(fs.readFileSync('data/config/private.pem', 'ascii'));
 
+/**
+ * What a capture attempt did: the report's evidence key, whether this call is
+ * what opened it, whether the window moved, and when it now closes. `::track`
+ * reads it so a moderator is told the truth about a capture somebody else
+ * already started.
+ */
+export type InputCaptureResult = {
+    uuid: string;
+    started: boolean;
+    extended: boolean;
+    endsAt: number;
+};
+
 type LogoutRequest = {
     save: Uint8Array;
+    // the Adventurer Log lines since the last save; resent with every retry,
+    // which the login server's (session, seq) key makes harmless
+    adventure: AdventureBatch;
     lastAttempt: number;
 };
 
 class World {
-    private loginThread = new Worker(new URL('../server/login/LoginThread.ts', import.meta.url));
-    private friendThread = new Worker(new URL('../server/friend/FriendThread.ts', import.meta.url));
-    private loggerThread = new Worker(new URL('../server/logger/LoggerThread.ts', import.meta.url));
+    // Created by startThreads(), not here. As class fields these ran on `new World()`
+    // at the bottom of this module, so merely *importing* World span up two V8
+    // isolates - which the login server does, transitively through PlayerLoading,
+    // paying for two worker threads it never speaks to.
+    private loginThread!: Worker;
+    private friendThread!: Worker;
+    /**
+     * Null unless `logger.enabled`. The logger server has never run on this
+     * fleet, so every batch this thread was handed was serialised, posted and
+     * dropped on the floor; a world with the logger off now builds nothing and
+     * posts nothing.
+     */
+    private loggerThread: Worker | null = null;
     private devThread: Worker | null = null;
 
     private static readonly PLAYERS: number = 2047;
@@ -128,8 +159,32 @@ class World {
     private static readonly AFK_CHANCE1: number = 1 / (120 / 5); // 1/24 - 4% chance every 5 mins: avg 1 event every 2 hrs
     private static readonly AFK_CHANCE2: number = 1 / (60 / 5); // 1/12 - 8% chance every 5 mins: avg 1 event every 1 hr while "aggro zone" hasn't changed
 
+    /** How long a macro or bug-abuse report watches the offender for. */
+    private static readonly REPORT_TRACK_MS: number = 15 * 60 * 1000;
+
+    /** Live tails one world runs at once. Past this a report gets the ring and no tail. */
+    private static readonly MAX_LIVE_CAPTURES: number = 5;
+
+    /** How long a relayed `track` watches for; nothing expires it but time. */
+    private static readonly RELAY_TRACK_MS: number = 30 * 60 * 1000;
+
     private static readonly TIMEOUT_NO_CONNECTION: number = 50; // 30s with no connection (16 ticks in osrs)
     private static readonly TIMEOUT_NO_RESPONSE: number = 100; // 60s without any response
+    private static readonly MAP_UPDATE_TICKS: number = 9;
+
+    /**
+     * Captures in flight, by offender username: the dedupe window, the
+     * concurrency cap and the `evidence_end` that closes the chat window all
+     * read it. Entries leave when their window ends, so it is bounded by how
+     * many people are being watched at once.
+     *
+     * Keyed by username rather than by player, and holding the
+     * {@link InputCapture} itself, because the capture is the thing that has to
+     * survive the offender relogging: the Player object and its ring are gone,
+     * the entry is not, and `resumeInputCapture` hands this very object to the
+     * new ring so the uuid and the chunk numbering continue where they left off.
+     */
+    private inputCaptures: Map<string, { capture: InputCapture; endsAt: number; live: boolean }> = new Map();
 
     // the game/zones map
     readonly gameMap: GameMap = new GameMap(Environment.node.members);
@@ -152,7 +207,7 @@ class World {
     // zones
     readonly zonesTracking: Set<Zone> = new Set();
     readonly locObjTracker: LinkList<LocObjEvent> = new LinkList();
-    readonly queue: LinkList<EntityQueueState> = new LinkList();
+    readonly queue: LinkList<WorldQueue> = new LinkList();
     readonly npcEventQueue: LinkList<NpcEventRequest> = new LinkList();
     readonly objDelayedQueue: LinkList<ObjDelayedRequest> = new LinkList();
 
@@ -164,6 +219,9 @@ class World {
     currentTick: number = 0; // the current tick of the game world.
     nextTick: number = 0; // the next time the game world should tick.
     shutdownTick: number = -1;
+    pendingSaves: number = 0;
+    mapUpdateTick: number = -1;
+    readonly mapUpdatePlayers: Set<Player> = new Set();
     pmCount: number = 1; // can't be 0 as clients will ignore the pm, their array is filled with 0 as default
 
     vars: Int32Array = new Int32Array(); // var shared
@@ -176,12 +234,21 @@ class World {
     loginAddressAttempts: TTLCache<string, number> = new TTLCache({ ttl: 60000 });
     loginDeviceAttempts: TTLCache<string, number> = new TTLCache({ ttl: 15000 });
 
-    constructor() {
+    /**
+     * Spawns the worker threads. Called from start(), so a process that only
+     * imports World - the login server does - does not pay for isolates it will
+     * never post to.
+     */
+    private startThreads(): void {
+        this.loginThread = new Worker(new URL('../server/login/LoginThread.ts', import.meta.url));
+        this.friendThread = new Worker(new URL('../server/friend/FriendThread.ts', import.meta.url));
+        this.loggerThread = Environment.logger.enabled ? new Worker(new URL('../server/logger/LoggerThread.ts', import.meta.url)) : null;
+
         this.loginThread.on('message', msg => {
             try {
                 this.onLoginMessage(msg);
             } catch (err) {
-                console.error(err);
+                printException('Failed to handle login message', err);
             }
         });
 
@@ -189,7 +256,7 @@ class World {
             try {
                 this.onFriendMessage(msg);
             } catch (err) {
-                console.error(err);
+                printException('Failed to handle friend message', err);
             }
         });
     }
@@ -203,99 +270,108 @@ class World {
         return this.shutdownTick != -1 && this.currentTick >= this.shutdownTick - 50;
     }
 
-    reload(clearInvs: boolean = true): void {
-        OnDemand.reloadCache();
+    reload(clearInvs: boolean = true, changed: Set<string> | null = null): void {
+        const has = (tag: string) => changed === null || changed.has(tag);
 
-        VarPlayerType.load('data/pack');
-        VarBitType.load('data/pack');
-        ParamType.load('data/pack');
-        ObjType.load('data/pack');
-        LocType.load('data/pack');
-        NpcType.load('data/pack');
-        IdkType.load('data/pack');
-        SeqType.load('data/pack');
-        SpotanimType.load('data/pack');
-        CategoryType.load('data/pack');
-        EnumType.load('data/pack');
-        StructType.load('data/pack');
-        InvType.load('data/pack');
+        if (has('client') || has('ondemand')) {
+            OnDemand.reloadCache();
+            // midi lengths are memoised off that cache, so they are stale now
+            Midi.reset();
+        }
 
-        if (clearInvs) {
-            this.invs.clear();
-            for (let id = 0; id < InvType.count; id++) {
-                const inv = InvType.get(id);
+        if (has('varp')) VarPlayerType.load('data/pack');
+        if (has('varbit')) VarBitType.load('data/pack');
+        if (has('param')) ParamType.load('data/pack');
+        if (has('obj')) ObjType.load('data/pack');
+        if (has('loc')) LocType.load('data/pack');
+        if (has('npc')) NpcType.load('data/pack');
+        if (has('idk')) IdkType.load('data/pack');
+        if (has('seq')) SeqType.load('data/pack');
+        if (has('spotanim')) SpotanimType.load('data/pack');
+        if (has('category')) CategoryType.load('data/pack');
+        if (has('enum')) EnumType.load('data/pack');
+        if (has('struct')) StructType.load('data/pack');
 
-                if (inv.scope === InvType.SCOPE_SHARED) {
-                    this.invs.add(Inventory.fromType(id));
-                } else if (inv.scope === InvType.SCOPE_TEMP) {
-                    for (const player of this.playerLoop.all()) {
-                        if (player.invs.has(id)) {
-                            player.invs.delete(id);
+        if (has('inv')) {
+            InvType.load('data/pack');
+
+            if (clearInvs) {
+                this.invs.clear();
+                for (let id = 0; id < InvType.count; id++) {
+                    const inv = InvType.get(id);
+
+                    if (inv.scope === InvType.SCOPE_SHARED) {
+                        this.invs.add(Inventory.fromType(id));
+                    } else if (inv.scope === InvType.SCOPE_TEMP) {
+                        for (const player of this.playerLoop.all()) {
+                            if (player.invs.has(id)) {
+                                player.invs.delete(id);
+                            }
                         }
                     }
                 }
             }
         }
 
-        MesanimType.load('data/pack');
-        DbTableType.load('data/pack');
-        DbRowType.load('data/pack');
-        DbTableIndex.init();
-        HuntType.load('data/pack');
-        VarNpcType.load('data/pack');
-        VarSharedType.load('data/pack');
+        if (has('mesanim')) MesanimType.load('data/pack');
+        if (has('dbtable')) DbTableType.load('data/pack');
+        if (has('dbrow')) DbRowType.load('data/pack');
+        if (has('dbtable') || has('dbrow')) DbTableIndex.init();
+        if (has('hunt')) HuntType.load('data/pack');
+        if (has('varn')) VarNpcType.load('data/pack');
 
-        if (this.vars.length !== VarSharedType.count) {
-            const old = this.vars;
-            this.vars = new Int32Array(VarSharedType.count);
-            for (let i = 0; i < VarSharedType.count && i < old.length; i++) {
-                this.vars[i] = old[i];
-            }
+        if (has('vars')) {
+            VarSharedType.load('data/pack');
+            if (this.vars.length !== VarSharedType.count) {
+                const old = this.vars;
+                this.vars = new Int32Array(VarSharedType.count);
+                for (let i = 0; i < VarSharedType.count && i < old.length; i++) {
+                    this.vars[i] = old[i];
+                }
 
-            const oldString = this.varsString;
-            this.varsString = new Array(VarSharedType.count);
-            for (let i = 0; i < VarSharedType.count && i < old.length; i++) {
-                this.varsString[i] = oldString[i];
-            }
+                const oldString = this.varsString;
+                this.varsString = new Array(VarSharedType.count);
+                for (let i = 0; i < VarSharedType.count && i < old.length; i++) {
+                    this.varsString[i] = oldString[i];
+                }
 
-            for (let i = 0; i < this.vars.length; i++) {
-                const varsh = VarSharedType.get(i);
-                if (varsh.type === ScriptVarType.STRING) {
-                    // todo: "null"? another value?
-                    continue;
-                } else {
-                    this.vars[i] = varsh.type === ScriptVarType.INT ? 0 : -1;
+                for (let i = 0; i < this.vars.length; i++) {
+                    const varsh = VarSharedType.get(i);
+                    if (varsh.type === ScriptVarType.STRING) {
+                        // todo: "null"? another value?
+                        continue;
+                    } else {
+                        this.vars[i] = varsh.type === ScriptVarType.INT ? 0 : -1;
+                    }
                 }
             }
         }
 
-        Component.load('data/pack');
+        if (has('interface')) Component.load('data/pack');
 
-        const count = ScriptProvider.load('data/pack');
-        if (Environment.node.debug) {
+        if (has('script')) {
+            const count = ScriptProvider.load('data/pack');
             if (count === -1) {
-                this.broadcastMes('There was an issue while reloading scripts.');
-            } else {
-                this.broadcastMes(`Loaded ${count} scripts.`);
-            }
-        } else {
-            if (count === -1) {
-                printError('There was an issue while reloading scripts.');
-            } else {
-                printDebug(`Loaded ${count} scripts.`);
+                if (Environment.node.debug) {
+                    this.broadcastMes('There was an issue while reloading scripts.');
+                }
+            } else if (changed === null) {
+                printDebug(`Loaded ${count} scripts`);
             }
         }
 
-        // todo: check if any jag files changed (transmitted) then reload crcs, instead of always
-        makeCrcs();
+        if (has('client')) {
+            makeCrcs();
+        }
     }
 
     async start(skipMaps = false, startCycle = true): Promise<void> {
         printInfo('Starting world');
 
+        this.startThreads();
+
         FontType.load('data/pack');
         WordEnc.load('data/pack');
-        Midi.load();
 
         this.reload();
 
@@ -319,12 +395,6 @@ class World {
             if (Environment.build.startup) {
                 this.rebuild();
             }
-        }
-
-        if (Environment.web.port === 80) {
-            printInfo(kleur.green().bold('World ready') + kleur.white().bold(': Visit http://localhost/rs2.cgi'));
-        } else {
-            printInfo(kleur.green().bold('World ready') + kleur.white().bold(': Visit http://localhost:' + Environment.web.port + '/rs2.cgi'));
         }
 
         if (startCycle) {
@@ -422,12 +492,19 @@ class World {
                 this.processShutdown();
             }
 
+            if (this.mapUpdateTick !== -1 && tick >= this.mapUpdateTick) {
+                this.processMapUpdate();
+            }
+
             if (tick % World.PLAYER_SAVERATE === 0 && tick > 0) {
                 // auto-save players every 15 mins
                 this.savePlayers();
             }
 
-            if (tick % World.PLAYER_COORDLOGRATE === 0 && tick > 0) {
+            // the check-in is the bulk of the session log - one row per player
+            // every 50 ticks, about 86,000 a day at thirty players - and
+            // nothing has ever read one, so it is not even built unless asked
+            if (Environment.logger.enabled && Environment.logger.sessionLog && tick % World.PLAYER_COORDLOGRATE === 0 && tick > 0) {
                 for (const player of this.playerLoop.all()) {
                     player.addSessionLog(LoggerEventType.MODERATOR, 'Server check in');
                 }
@@ -435,10 +512,14 @@ class World {
 
             // todo: move this into PLAYER_COORDLOGRATE if memory usage is sane?
             if (this.sessionLogs.length > 0) {
-                this.loggerThread.postMessage({
-                    type: 'session_log',
-                    logs: this.sessionLogs
-                });
+                // cleared either way: scripts add session logs of their own, and
+                // a world with the log switched off must not accumulate them
+                if (this.loggerThread && Environment.logger.sessionLog) {
+                    this.loggerThread.postMessage({
+                        type: 'session_log',
+                        logs: this.sessionLogs
+                    });
+                }
 
                 this.sessionLogs = [];
             }
@@ -450,12 +531,16 @@ class World {
             }
 
             if (this.wealthTransactions.length > 0) {
-                this.loggerThread.postMessage({
+                this.loggerThread?.postMessage({
                     type: 'wealth_event',
                     events: this.wealthTransactions
                 });
 
                 this.wealthTransactions = [];
+            }
+
+            if (this.inputCaptures.size > 0) {
+                this.expireInputCaptures(Date.now());
             }
 
             this.cycleStats[WorldStat.CYCLE] = Date.now() - start; // set the main logic stat here, before telemetry.
@@ -493,11 +578,17 @@ class World {
             }
 
             if (Environment.node.debugProfile) {
-                printInfo(`tick ${this.currentTick}: ${this.cycleStats[WorldStat.CYCLE]}/${this.tickRate} ms, ${Math.trunc(process.memoryUsage().heapTotal / 1024 / 1024)} MB heap`);
-                printDebug(`${this.getTotalPlayers()}/${World.PLAYERS} players | ${this.getTotalNpcs()}/${World.NPCS} npcs | ${this.gameMap.getTotalZones()} zones | ${this.gameMap.getTotalLocs()} locs | ${this.gameMap.getTotalObjs()} objs`);
-                printDebug(
-                    `${this.cycleStats[WorldStat.WORLD]} ms world | ${this.cycleStats[WorldStat.CLIENT_IN]} ms client in | ${this.cycleStats[WorldStat.NPC]} ms npcs | ${this.cycleStats[WorldStat.PLAYER]} ms players | ${this.cycleStats[WorldStat.LOGOUT]} ms logout | ${this.cycleStats[WorldStat.LOGIN]} ms login | ${this.cycleStats[WorldStat.ZONE]} ms zones | ${this.cycleStats[WorldStat.CLIENT_OUT]} ms client out | ${this.cycleStats[WorldStat.CLEANUP]} ms cleanup`
-                );
+                const time = `tick ${this.currentTick}: ${this.cycleStats[WorldStat.CYCLE]}/${this.tickRate} ms`;
+                if (this.tickRate > 0 && this.cycleStats[WorldStat.CYCLE] > this.tickRate) {
+                    const stats = this.cycleStats;
+                    printWarning(
+                        `Slow ${time} (world ${stats[WorldStat.WORLD]}, client in ${stats[WorldStat.CLIENT_IN]}, npcs ${stats[WorldStat.NPC]}, players ${stats[WorldStat.PLAYER]}, logout ${stats[WorldStat.LOGOUT]}, login ${stats[WorldStat.LOGIN]}, zones ${stats[WorldStat.ZONE]}, client out ${stats[WorldStat.CLIENT_OUT]}, cleanup ${stats[WorldStat.CLEANUP]})`
+                    );
+                } else if (this.currentTick % 100 === 0) {
+                    printDebug(
+                        `${time}, ${Math.trunc(process.memoryUsage().heapTotal / 1024 / 1024)} MB heap, ${this.getTotalPlayers()} players, ${this.getTotalNpcs()} npcs, ${this.gameMap.getTotalZones()} zones, ${this.gameMap.getTotalLocs()} locs, ${this.gameMap.getTotalObjs()} objs`
+                    );
+                }
             }
 
             this.currentTick++;
@@ -507,10 +598,7 @@ class World {
 
             setTimeout(this.cycle.bind(this), Math.max(0, this.tickRate - (Date.now() - start) - drift));
         } catch (err) {
-            if (err instanceof Error) {
-                printError('eep eep cabbage! An unhandled error occurred during the cycle: ' + err.message);
-                console.error(err.stack);
-            }
+            printException('eep eep cabbage! An unhandled error occurred during the cycle', err);
 
             printError('Removing all players...');
 
@@ -533,8 +621,7 @@ class World {
 
         // - world queue
         for (const request of this.queue.all()) {
-            const delay = request.delay--;
-            if (delay > 0) {
+            if (this.currentTick < request.executionTick) {
                 continue;
             }
 
@@ -556,7 +643,7 @@ class World {
                     this.enqueueScript(script, script.popInt());
                 }
             } catch (err) {
-                console.error(err);
+                printException(`Failed to run queued script ${script.script.name}`, err);
             }
         }
 
@@ -570,7 +657,7 @@ class World {
                 request.unlink();
                 this.addObj(request.obj, request.receiver64, request.duration);
             } catch (err) {
-                console.error(err);
+                printException('Failed to add delayed obj', err);
             }
         }
 
@@ -633,7 +720,7 @@ class World {
                     this.logPublicChat(player, player.logMessage);
                 }
             } catch (err) {
-                console.error(err);
+                printException(`Failed to process input for ${player.username}`, err);
                 if (isClientConnected(player)) {
                     player.logout();
                     player.client.close();
@@ -668,7 +755,7 @@ class World {
             try {
                 npc.turn();
             } catch (err) {
-                console.error(err);
+                printException(`Failed to process NPC ${NpcType.get(npc.type).debugname ?? npc.type} (nid ${npc.nid})`, err);
                 this.removeNpc(npc, 0);
             }
         }
@@ -725,7 +812,7 @@ class World {
                     player.validateDistanceWalked();
                 }
             } catch (err) {
-                console.error(err);
+                printException(`Failed to process ${player.username}`, err);
                 if (isClientConnected(player)) {
                     player.logout();
                     player.client.close();
@@ -741,7 +828,7 @@ class World {
 
         for (const player of this.playerLoop.all()) {
             let force = false;
-            if (this.shutdown || this.currentTick - player.lastResponse >= World.TIMEOUT_NO_RESPONSE) {
+            if (this.shutdown || this.currentTick - player.lastResponse >= World.TIMEOUT_NO_RESPONSE || (this.mapUpdateTick !== -1 && this.currentTick >= this.mapUpdateTick && this.mapUpdatePlayers.has(player))) {
                 // world shutdown or x-logged / timed out for 60s: force logout
                 player.loggingOut = true;
                 force = true;
@@ -798,7 +885,8 @@ class World {
                 this.loginThread.postMessage({
                     type: 'player_logout',
                     username,
-                    save: request.save
+                    save: request.save,
+                    adventure: request.adventure
                 });
             }
         }
@@ -943,6 +1031,13 @@ class World {
             this.gameMap.getZone(player.x, player.z, player.level).enter(player);
             player.onLogin();
 
+            // after onLogin, so a capture is only re-armed on somebody who is
+            // actually in the world: everything above this line can still turn
+            // the login away
+            if (this.inputCaptures.size > 0) {
+                this.resumeInputCapture(player);
+            }
+
             if (this.shutdownTick != -1) {
                 player.write(new UpdateRebootTimer(this.shutdownTick - this.currentTick));
             }
@@ -970,7 +1065,7 @@ class World {
                 }
                 // If this is false, we have not constructed our LinkedList properly somewhere
                 else {
-                    console.error('Loc Obj event is invalid');
+                    printError('Loc Obj event is invalid');
                 }
             }
 
@@ -979,10 +1074,7 @@ class World {
                 zone.computeShared();
             }
         } catch (err) {
-            if (err instanceof Error) {
-                printError(`Error during processZones: ${err.message}`);
-                console.error(err.stack);
-            }
+            printException('Failed to process zones', err);
         }
         this.cycleStats[WorldStat.ZONE] = Date.now() - start;
     }
@@ -1122,7 +1214,7 @@ class World {
                 // - flush packets
                 player.encodeOut();
             } catch (err) {
-                console.error(err);
+                printException(`Failed to send output to ${player.username}`, err);
                 if (isClientConnected(player)) {
                     player.logout();
                     player.client.close();
@@ -1207,6 +1299,16 @@ class World {
     }
 
     private processShutdown(): void {
+        // First thing, and on the first shutdown tick rather than beside
+        // process.exit: nothing will ever reach `endsAt` now, and the logger
+        // thread needs the ticks between here and the exit to get the messages
+        // out. A capture that never posts its end is a report whose
+        // after-window chat is never copied - the world remembered to stop
+        // watching and forgot to say so.
+        if (this.inputCaptures.size > 0) {
+            this.expireInputCaptures(Date.now(), true);
+        }
+
         for (const player of this.playerLoop.all()) {
             if (isClientConnected(player)) {
                 player.logout();
@@ -1228,6 +1330,9 @@ class World {
         if (online === 0 && this.logoutRequests.size === 0) {
             printInfo('Server shutdown complete');
             process.exit(0);
+        } else if (online === 0 && this.logoutRequests.size !== this.pendingSaves) {
+            this.pendingSaves = this.logoutRequests.size;
+            printInfo(`Waiting on ${this.pendingSaves} player save${this.pendingSaves === 1 ? '' : 's'}`);
         }
 
         if (duration > 2) {
@@ -1236,18 +1341,67 @@ class World {
         }
     }
 
+    private processMapUpdate(): void {
+        for (const player of this.mapUpdatePlayers) {
+            if (player.slot === -1 || this.players[player.slot] !== player) {
+                this.mapUpdatePlayers.delete(player);
+                continue;
+            }
+
+            player.loggingOut = true;
+            if (isClientConnected(player)) {
+                player.addSessionLog(LoggerEventType.ENGINE, 'Logged out for map update');
+                player.logout();
+                player.client.close();
+            }
+        }
+
+        if (this.mapUpdatePlayers.size === 0) {
+            this.mapUpdateTick = -1;
+        }
+    }
+
+    applyMapChanges(maps: [string, MapChange][]): void {
+        let client = false;
+        for (const [xz, change] of maps) {
+            if (change.m || change.l) {
+                client = true;
+            }
+            try {
+                this.gameMap.applyMapChange(xz, change);
+            } catch (err) {
+                printException(`Failed to apply map change ${xz}`, err);
+            }
+        }
+
+        if (!client) {
+            return;
+        }
+
+        this.mapUpdateTick = this.currentTick + World.MAP_UPDATE_TICKS;
+        for (const player of this.playerLoop.all()) {
+            this.mapUpdatePlayers.add(player);
+        }
+        for (const player of this.mapUpdatePlayers) {
+            player.write(new UpdateRebootTimer(World.MAP_UPDATE_TICKS));
+        }
+    }
+
     private savePlayers(): void {
         for (const player of this.playerLoop.all()) {
             this.loginThread.postMessage({
                 type: 'player_autosave',
                 username: player.username,
-                save: player.save()
+                save: player.save(),
+                // fire-and-forget like the save: lines lost with a lost
+                // autosave are lines the save they belong to lost too
+                adventure: player.takeAdventure()
             });
         }
     }
 
     enqueueScript(script: ScriptState, delay: number = 0): void {
-        this.queue.addTail(new EntityQueueState(script, delay + 1));
+        this.queue.addTail(new WorldQueue(script, this.currentTick + delay + 1));
     }
 
     getInventory(inv: number): Inventory | null {
@@ -1333,6 +1487,13 @@ class World {
         }
     }
 
+    removeStaticNpc(npc: Npc): void {
+        this.removeNpc(npc, -1);
+        rsbuf.removeNpc(npc.nid);
+        this.npcs.remove(npc.nid);
+        npc.cleanup();
+    }
+
     getLoc(x: number, z: number, level: number, locId: number): Loc | null {
         return this.gameMap.getZone(x, z, level).getLoc(x, z, locId);
     }
@@ -1350,7 +1511,6 @@ class World {
     }
 
     addLoc(loc: Loc, duration: number): void {
-        // printDebug(`[World] addLoc => name: ${LocType.get(loc.type).name}, duration: ${duration}`);
         const type: LocType = LocType.get(loc.type);
         if (type.blockwalk) {
             changeLocCollision(loc.shape, loc.angle, type.blockrange, type.length, type.width, type.active, loc.x, loc.z, loc.level, true);
@@ -1401,14 +1561,12 @@ class World {
     }
 
     mergeLoc(loc: Loc, player: Player, startCycle: number, endCycle: number, south: number, east: number, north: number, west: number): void {
-        // printDebug(`[World] mergeLoc => name: ${LocType.get(loc.type).name}`);
         const zone: Zone = this.gameMap.getZone(loc.x, loc.z, loc.level);
         zone.mergeLoc(loc, player, startCycle, endCycle, south, east, north, west);
         this.trackZone(zone);
     }
 
     animLoc(loc: Loc, seq: number): void {
-        // printDebug(`[World] animLoc => name: ${LocType.get(loc.type).name}, seq: ${seq}`);
         const zone: Zone = this.gameMap.getZone(loc.x, loc.z, loc.level);
         zone.animLoc(loc, seq);
         this.trackZone(zone);
@@ -1506,7 +1664,6 @@ class World {
     }
 
     changeObj(obj: Obj, newCount: number): void {
-        // printDebug(`[World] changeObj => name: ${ObjType.get(obj.type).name}, receiverId: ${receiverId}, newCount: ${newCount}`);
         const zone: Zone = this.gameMap.getZone(obj.x, obj.z, obj.level);
         zone.changeObj(obj, obj.count, newCount);
         this.trackZone(zone);
@@ -1518,7 +1675,6 @@ class World {
         if (!obj.isActive) {
             return;
         }
-        // printDebug(`[World] removeObj => name: ${ObjType.get(obj.type).name}, duration: ${duration}`);
         const zone: Zone = this.gameMap.getZone(obj.x, obj.z, obj.level);
         const adjustedDuration = this.scaleByPlayerCount(duration);
         zone.removeObj(obj);
@@ -1547,7 +1703,6 @@ class World {
     // ----
 
     addFriend(player: Player, targetUsername37: bigint) {
-        //printDebug(`[World] addFriend => player: ${player.username}, target: ${targetUsername37} (${fromBase37(targetUsername37)})`);
         this.friendThread.postMessage({
             type: 'player_friendslist_add',
             username: player.username,
@@ -1556,7 +1711,6 @@ class World {
     }
 
     removeFriend(player: Player, targetUsername37: bigint) {
-        //printDebug(`[World] removeFriend => player: ${player.username}, target: ${targetUsername37} (${fromBase37(targetUsername37)})`);
         this.friendThread.postMessage({
             type: 'player_friendslist_remove',
             username: player.username,
@@ -1565,7 +1719,6 @@ class World {
     }
 
     addIgnore(player: Player, targetUsername37: bigint) {
-        //printDebug(`[World] addIgnore => player: ${player.username}, target: ${targetUsername37} (${fromBase37(targetUsername37)})`);
         this.friendThread.postMessage({
             type: 'player_ignorelist_add',
             username: player.username,
@@ -1574,7 +1727,6 @@ class World {
     }
 
     removeIgnore(player: Player, targetUsername37: bigint) {
-        //printDebug(`[World] removeIgnore => player: ${player.username}, target: ${targetUsername37} (${fromBase37(targetUsername37)})`);
         this.friendThread.postMessage({
             type: 'player_ignorelist_remove',
             username: player.username,
@@ -1645,8 +1797,6 @@ class World {
     }
 
     sendPrivateMessage(player: Player, targetUsername37: bigint, message: string): void {
-        //printDebug(`[World] sendPrivateMessage => player: ${player.username}, target: ${targetUsername37} (${fromBase37(targetUsername37)}), message: '${message}'`);
-
         this.friendThread.postMessage({
             type: 'private_message',
             username: player.username,
@@ -1764,44 +1914,56 @@ class World {
         this.devThread.on('message', msg => {
             try {
                 if (msg.type === 'dev_reload') {
-                    this.reload();
+                    try {
+                        this.reload(true, new Set(msg.changed));
+                    } finally {
+                        this.applyMapChanges(msg.maps);
+                    }
                 } else if (msg.type === 'dev_failure') {
                     if (msg.error) {
-                        console.error(msg.error);
+                        printError(msg.error);
 
-                        this.broadcastMes(msg.error.replaceAll(`${Environment.build.srcDir}/scripts/`, ''));
-                        this.broadcastMes('Check the console for more information.');
+                        const lines: string[] = msg.error.replaceAll(`${Environment.build.srcDir}/`, '').split('\n');
+                        this.broadcastMes(lines[0]);
+                        if (lines.length > 1) {
+                            this.broadcastMes('Check the console for more information.');
+                        }
                     }
                 } else if (msg.type === 'dev_progress') {
                     if (msg.broadcast) {
-                        printDebug(msg.broadcast);
-
+                        printInfo(msg.broadcast);
                         this.broadcastMes(msg.broadcast);
                     } else if (msg.text) {
                         printInfo(msg.text);
                     }
                 }
             } catch (err) {
-                console.error(err);
+                printException('Failed to apply dev changes', err);
             }
         });
 
         // todo: catch all cases where it might exit instead of throwing an error, so we aren't
         // re-initializing the file watchers after errors
+        this.devThread.on('error', err => printException('Dev thread error', err));
+
         this.devThread.on('exit', () => {
             try {
                 // todo: remove this mes after above the todo above is addressed
                 this.broadcastMes('Error while rebuilding - see console for more info.');
 
-                this.createDevThread();
+                setTimeout(() => {
+                    this.createDevThread();
+                    this.rebuild();
+                }, 1000);
             } catch (err) {
-                console.error(err);
+                printException('Failed to restart dev thread', err);
             }
         });
     }
 
     rebootTimer(duration: number): void {
         this.shutdownTick = this.currentTick + duration;
+        printInfo(duration > 0 ? `Server shutting down in ${Math.ceil((duration * World.TICKRATE) / 1000)} seconds` : 'Server shutting down');
 
         for (const player of this.playerLoop.all()) {
             player.write(new UpdateRebootTimer(this.shutdownTick - this.currentTick));
@@ -1826,12 +1988,15 @@ class World {
         }
     }
 
-    rebuild() {
-        if (this.devThread) {
-            this.devThread.postMessage({
-                type: 'world_rebuild'
-            });
+    rebuild(): boolean {
+        if (!this.devThread) {
+            return false;
         }
+
+        this.devThread.postMessage({
+            type: 'world_rebuild'
+        });
+        return true;
     }
 
     onLoginMessage(msg: GenericLoginThreadResponse) {
@@ -1893,7 +2058,7 @@ class World {
                 return;
             }
 
-            const { username, lowMemory, reconnecting, staffmodlevel, muted_until, members, messageCount } = msg;
+            const { username, lowMemory, reconnecting, staffmodlevel, muted_until, members, messageCount, account_id } = msg;
             const save = msg.save ?? new Uint8Array();
 
             // if (reconnecting && !this.getPlayerByUsername(username)) {
@@ -1913,6 +2078,9 @@ class World {
                 const player = PlayerLoading.load(username, new Packet(save), client);
 
                 player.session = client.uuid;
+                // the only place the world learns it: Report Abuse needs it to
+                // name the reporter, and nothing else on the player carries it
+                player.account_id = account_id ?? -1;
                 player.reconnecting = reconnecting;
                 player.staffModLevel = staffmodlevel ?? 0;
                 player.lowMemory = lowMemory;
@@ -1944,9 +2112,7 @@ class World {
                 this.newPlayers.add(player);
                 client.state = 1;
             } catch (err) {
-                if (err instanceof Error) {
-                    console.error(username, err.message);
-                }
+                printException(`Failed to load save for ${username}`, err);
 
                 // bad save :( the player won't be happy
                 client.send(Uint8Array.from([13]));
@@ -1966,6 +2132,8 @@ class World {
 
             if (success) {
                 this.logoutRequests.delete(username);
+            } else {
+                printWarning(`Could not save ${username}, retrying in 15 seconds`);
             }
         }
     }
@@ -1979,7 +2147,6 @@ class World {
                 // TODO make getPlayerByUsername37?
                 const player = this.getPlayerByUsername(fromBase37(username37));
                 if (!player) {
-                    printError(`FriendThread: player ${fromBase37(username37)} not found`);
                     return;
                 }
 
@@ -1995,7 +2162,6 @@ class World {
                 // TODO make getPlayerByUsername37?
                 const player = this.getPlayerByUsername(fromBase37(username37));
                 if (!player) {
-                    printError(`FriendThread: player ${fromBase37(username37)} not found`);
                     return;
                 }
 
@@ -2015,7 +2181,6 @@ class World {
 
                 const player = this.getPlayerByUsername(fromBase37(target));
                 if (!player) {
-                    printError(`FriendThread: player ${fromBase37(target)} not found`);
                     return;
                 }
 
@@ -2054,7 +2219,14 @@ class World {
 
                 const player = this.getPlayerByUsername(username);
                 if (player) {
-                    player.input.active = state;
+                    if (state) {
+                        // there is no report behind a relayed track, so it gets
+                        // an evidence key of its own: whoever asked for it wants
+                        // the stream, and `report_input` is where the stream goes
+                        this.captureInput(player.username, player, Date.now(), World.RELAY_TRACK_MS);
+                    } else {
+                        this.stopInputCapture(player.username);
+                    }
                 }
             } else if (opcode === FriendsServerOpcodes.RELAY_RELOAD) {
                 this.reload(false);
@@ -2077,7 +2249,7 @@ class World {
                 printError('Unknown friend message: ' + opcode);
             }
         } catch (err) {
-            console.log(err);
+            printException(`Failed to handle friend message ${opcode}`, err);
         }
     }
 
@@ -2147,11 +2319,22 @@ class World {
             const _loginServer = World.loginBuf.g1(); // jagex stores player saves on different servers
             client.send(Uint8Array.from([0]));
 
+            client.loginSeed = [randomInt(0x1000000), randomInt(0x100000000) | 0];
+
             const seed = new Packet(new Uint8Array(8));
-            seed.p4(Math.floor(Math.random() * 0x00ffffff));
-            seed.p4(Math.floor(Math.random() * 0xffffffff));
+            seed.p4(client.loginSeed[0]);
+            seed.p4(client.loginSeed[1]);
             client.send(seed.data);
         } else if (client.opcode === 16 || client.opcode === 18) {
+            const loginSeed = client.loginSeed;
+            client.loginSeed = null;
+
+            if (!loginSeed) {
+                client.send(Uint8Array.from([11]));
+                client.close();
+                return;
+            }
+
             let rev = World.loginBuf.g1();
             if (rev === 0xff) {
                 rev = World.loginBuf.g2();
@@ -2188,6 +2371,13 @@ class World {
             for (let i = 0; i < 4; i++) {
                 seed[i] = World.loginBuf.g4s();
             }
+
+            if (seed[2] !== loginSeed[0] || seed[3] !== loginSeed[1]) {
+                client.send(Uint8Array.from([6]));
+                client.close();
+                return;
+            }
+
             client.decryptor = new Isaac(seed);
 
             for (let i = 0; i < 4; i++) {
@@ -2196,8 +2386,8 @@ class World {
             client.encryptor = new Isaac(seed);
 
             const uid = World.loginBuf.g4s();
-            const username = World.loginBuf.gjstr();
-            const password = World.loginBuf.gjstr();
+            const username = World.loginBuf.gstr();
+            const password = World.loginBuf.gstr();
 
             if (Environment.node.production && Environment.node.rateLimitDeviceLogin > 0) {
                 const last = this.loginDeviceAttempts.get(`${uid}@${client.remoteAddress}`);
@@ -2336,29 +2526,272 @@ class World {
         });
     }
 
-    notifyPlayerReport(player: Player, offender: string, reason: ReportAbuseReason) {
-        if (reason === ReportAbuseReason.MACROING || reason === ReportAbuseReason.BUG_ABUSE) {
-            const offenderPlayer = this.getPlayerByUsername(offender);
-            if (offenderPlayer) {
-                // Immediately turn on tracking when a user is reported as macroing or abusing a bug.
-                offenderPlayer.input.active = true;
-            }
+    /**
+     * An item a staff member conjured out of nothing, on its way to the public
+     * spawn log.
+     *
+     * Only on a production world: a developer filling their own inventory on a
+     * dev box is not a fact about the live economy, and `/economy` would be
+     * unreadable if it were. `::give`, `::givecrap` and `::givemany` name the
+     * staff member as their own recipient; `::giveother` names somebody else.
+     *
+     * `count` is what `invAdd` actually took, not what the moderator asked
+     * for: a full backpack turns `::givemany` into nothing at all, and the
+     * economy page counts items that exist. Zero of them is not a spawn, so
+     * nothing is logged.
+     *
+     * An account id of 0 or less means the world never got one from the login
+     * server, and `staff_spawn.staff_account_id` is the one column that cannot
+     * be null - so there is nothing to attribute the row to and it is dropped
+     * rather than written against a made-up account.
+     */
+    notifyStaffSpawn(staff: Player, target: Player, itemId: number, count: number) {
+        if (!Environment.node.production || staff.account_id <= 0 || count <= 0) {
+            return;
         }
-        this.loggerThread.postMessage({
-            type: 'report',
-            session_uuid: player.session,
-            coord: player.coord,
-            offender,
-            reason
+
+        this.loginThread.postMessage({
+            type: 'player_spawn',
+            staff_account_id: staff.account_id,
+            target_account_id: target.account_id > 0 ? target.account_id : null,
+            item_id: itemId,
+            count,
+            world: Environment.node.id
         });
     }
 
-    submitInputTracking(player: Player, buf: Uint8Array) {
-        this.loggerThread.postMessage({
-            type: 'input_track',
+    /**
+     * A Report Abuse, and - for the two reasons a mouse stream can answer - the
+     * evidence that goes with it.
+     *
+     * The uuid is generated here rather than by either hub process, because
+     * both of them need it and neither can wait for the other: the login server
+     * writes it on the `report` row and the logger server writes it on every
+     * `report_input` and `report_chat` row, and the two never speak.
+     *
+     * One capture per offender per window. A macroer reported by six people in
+     * the same minute is the ordinary case, and six copies of the same fifteen
+     * minutes of mouse movement is six times the rows for no more information,
+     * so the later reports point at the first one's evidence.
+     */
+    notifyPlayerReport(player: Player, offender: string, reason: ReportAbuseReason, trackMs: number = World.REPORT_TRACK_MS): InputCaptureResult | null {
+        const now = Date.now();
+        const offenderPlayer = this.getPlayerByUsername(offender);
+        const wanted = reason === ReportAbuseReason.MACROING || reason === ReportAbuseReason.BUG_ABUSE;
+
+        // the ring already holds the minutes before this moment; the tail
+        // records the ones after it
+        const capture = wanted && offenderPlayer ? this.captureInput(offender, offenderPlayer, now, trackMs) : null;
+        const uuid = capture ? capture.uuid : null;
+
+        // to the login thread, not the logger: the logger server is disabled on
+        // this fleet, so every report used to be dropped while the player was
+        // told it had been received. The login server owns the `report` table
+        // and writes the reporter and the world alongside the row.
+        this.loginThread.postMessage({
+            type: 'player_report',
+            account_id: player.account_id,
             session_uuid: player.session,
-            timestamp: Date.now(),
-            buf: Buffer.from(buf).toString('base64')
+            coord: player.coord,
+            offender,
+            reason,
+            uuid,
+            // resolved here only when the offender is on this world; the login
+            // server resolves the account from the username either way
+            offender_account_id: offenderPlayer && offenderPlayer.account_id > 0 ? offenderPlayer.account_id : null,
+            offender_session_uuid: offenderPlayer ? offenderPlayer.session : null,
+            offender_coord: offenderPlayer ? offenderPlayer.coord : null
+        });
+
+        return capture;
+    }
+
+    /**
+     * Point a player's input ring at a report, and answer with the report's uuid.
+     *
+     * A capture already running for this offender is reused whole: same uuid,
+     * same window, no second tail. Past {@link World.MAX_LIVE_CAPTURES}
+     * concurrent tails the report still gets everything the ring was holding -
+     * the ten minutes before it, which is the half that matters - but nothing
+     * after it, so a bot raid reporting itself cannot turn one world into a
+     * chunk-a-second writer.
+     */
+    private captureInput(offender: string, player: Player, now: number, trackMs: number): InputCaptureResult {
+        const running = this.inputCaptures.get(offender);
+
+        if (running) {
+            // a second report on somebody already being watched moves the end
+            // of the window they already have; it never shortens it, so a
+            // one-minute ::track cannot cut a fifteen-minute report short
+            const endsAt = Math.max(running.endsAt, now + trackMs);
+            const extended = endsAt > running.endsAt;
+
+            running.endsAt = endsAt;
+
+            if (running.live) {
+                if (player.input.isTracked()) {
+                    player.input.extend(endsAt);
+                } else {
+                    // the offender relogged, or their tail ran out before the
+                    // window did: point the new ring at the report that is
+                    // already open rather than starting a second one. The same
+                    // capture object goes back in, so the chunk numbering picks
+                    // up where the last ring left it.
+                    player.input.track(endsAt, running.capture);
+                }
+            }
+
+            return { uuid: running.capture.uuid, started: false, extended, endsAt };
+        }
+
+        let live = 0;
+        for (const state of this.inputCaptures.values()) {
+            if (state.live) {
+                live++;
+            }
+        }
+
+        const capture: InputCapture = {
+            uuid: randomUUID(),
+            reportAt: now,
+            accountId: player.account_id > 0 ? player.account_id : null,
+            nextSeq: 0
+        };
+
+        const tail = live < World.MAX_LIVE_CAPTURES;
+        const endsAt = now + trackMs;
+
+        // the capture object itself, not a copy of its fields: the ring and the
+        // map share it, so `nextSeq` is one counter for the whole report even
+        // when three rings in a row write into it
+        this.inputCaptures.set(offender, { capture, endsAt, live: tail });
+
+        // unconditionally, and before any chunk: the before-window chat is
+        // worth keeping even for an offender whose ring is empty - somebody who
+        // just logged in, or a Java client that sends one move record a packet -
+        // and a capture that produced no chunk at all would otherwise leave no
+        // trace on the logger side whatsoever.
+        this.loggerThread?.postMessage({
+            type: 'evidence_begin',
+            report_uuid: capture.uuid,
+            report_at: capture.reportAt,
+            offender_account_id: capture.accountId
+        });
+
+        if (tail) {
+            player.input.track(endsAt, capture);
+        } else {
+            player.input.dumpRing(capture);
+        }
+
+        return { uuid: capture.uuid, started: true, extended: true, endsAt };
+    }
+
+    /**
+     * Stop watching somebody early. The tail submits what it had before it
+     * closes; no `evidence_end` is posted, because a capture stopped by hand
+     * has no after-window worth copying.
+     */
+    stopInputCapture(offender: string): boolean {
+        const had = this.inputCaptures.delete(offender);
+        const player = this.getPlayerByUsername(offender);
+        const running = player ? player.input.isTracked() : false;
+
+        player?.input.untrack();
+
+        // false means there was nothing to stop, which is a different thing to
+        // say to a moderator than "stopped"
+        return had || running;
+    }
+
+    /**
+     * Close the window on any capture whose time is up. `evidence_end` is what
+     * tells the logger server to copy the after-window chat, so it is posted
+     * for a ring-only capture too: there is no input tail to end, but there is
+     * still a quarter of an hour of the offender's chat worth keeping.
+     *
+     * `all` closes every open capture regardless of the clock, which is what a
+     * world on its way down does: the process is about to exit, nothing will
+     * ever reach `endsAt`, and a capture that never posts its end is a report
+     * whose after-window chat is never copied at all.
+     */
+    private expireInputCaptures(now: number, all: boolean = false) {
+        for (const [offender, state] of this.inputCaptures) {
+            if (!all && now < state.endsAt) {
+                continue;
+            }
+
+            this.inputCaptures.delete(offender);
+
+            this.loggerThread?.postMessage({
+                type: 'evidence_end',
+                report_uuid: state.capture.uuid,
+                // the after-window starts where the before-window stopped, and
+                // the logger has nothing else to work it out from
+                report_at: state.capture.reportAt,
+                offender_account_id: state.capture.accountId,
+                ended_at: now
+            });
+        }
+    }
+
+    /**
+     * An offender who was being watched when they logged out, logging back in.
+     *
+     * They arrive as a new Player with an empty ring, and without this the
+     * capture would go on counting down over somebody the world is no longer
+     * recording - the second half of a fifteen-minute window silently empty.
+     * The tail is re-armed on the new ring under the same uuid, and
+     * `InputRing.track` writes marker 4 as it always does, so the decoder sees
+     * a second "the live tail begins here" and knows the gap between the last
+     * chunk and this one is a logout rather than a player who stopped moving.
+     *
+     * Only a capture that had a tail to begin with: a report past
+     * {@link World.MAX_LIVE_CAPTURES} was given the ring and no tail, and a
+     * relog is not the moment to hand it one.
+     */
+    private resumeInputCapture(player: Player): void {
+        const state = this.inputCaptures.get(player.username);
+
+        if (!state || !state.live || Date.now() >= state.endsAt) {
+            return;
+        }
+
+        player.input.track(state.endsAt, state.capture);
+    }
+
+    /**
+     * One finished chunk of a player's input, on its way to `report_input`.
+     *
+     * `kind` is where it came from: `ring` for a chunk that was already in the
+     * player's ring when the report landed - the minutes before it, which is
+     * the half that used never to exist - and `live` for one captured after.
+     * Everything the logger server needs to file the row and to copy the chat
+     * window rides along, so it never has to ask the login server anything.
+     */
+    submitInputTracking(player: Player, chunk: InputChunk, kind: 'ring' | 'live') {
+        const capture = player.input.capture;
+
+        if (!capture) {
+            return;
+        }
+
+        this.loggerThread?.postMessage({
+            type: 'report_evidence',
+            kind: 'input',
+            report_uuid: capture.uuid,
+            report_at: capture.reportAt,
+            offender_account_id: capture.accountId,
+            capture: kind,
+            // the capture's counter, not the ring's: `chunk.seq` restarts at 0
+            // with every new Player object, and a relog inside the window would
+            // otherwise file its first chunk under a number the ring before it
+            // already used
+            seq: capture.nextSeq++,
+            started_at: chunk.startedAt,
+            flushed_at: chunk.flushedAt,
+            client: player.clientKind,
+            data: Buffer.from(chunk.bytes).toString('base64')
         });
     }
 
@@ -2367,6 +2800,7 @@ class World {
 
         this.logoutRequests.set(player.username, {
             save,
+            adventure: player.takeAdventure(),
             lastAttempt: -1
         });
     }

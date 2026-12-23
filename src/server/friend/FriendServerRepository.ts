@@ -2,6 +2,7 @@ import { db } from '#/db/query.js';
 import { ChatModePrivate } from '#/engine/entity/ChatModes.js';
 import Environment from '#/util/Environment.js';
 import { fromBase37, toBase37 } from '#/util/JString.js';
+import { printError } from '#/util/Logger.js';
 
 /**
  * Stores friends data related to players.
@@ -75,7 +76,7 @@ export class FriendServerRepository {
         const newIndex = this.playersByWorld[world].findIndex(p => p === null);
         if (newIndex === -1) {
             // TODO handle this better?
-            console.error(`[Friends]: World ${world} is full`);
+            printError(`[Friends]: World ${world} is full`);
             return false;
         }
 
@@ -187,7 +188,6 @@ export class FriendServerRepository {
         const index = this.playerFriends[username].indexOf(targetUsername37);
 
         if (index === -1) {
-            // console.error(`[Friends]: ${username} tried to remove ${targetUsername} from their friend list, but they are not friends`);
             return;
         }
 
@@ -208,7 +208,6 @@ export class FriendServerRepository {
         this.playerFriends[username] = this.playerFriends[username] ?? [];
 
         if (this.playerFriends[username].includes(targetUsername37)) {
-            // console.error(`[Friends]: ${username} tried to add ${targetUsername} to their friend list, but they are already friends`);
             return;
         }
 
@@ -228,7 +227,7 @@ export class FriendServerRepository {
             .executeTakeFirst();
         const limit = account.members ? 200 : 100;
 
-        if (list && (list.count as number) >= limit) {
+        if (list && Number(list.count) >= limit) {
             return;
         }
 
@@ -267,7 +266,7 @@ export class FriendServerRepository {
             .select(({ fn }) => fn.countAll().as('count'))
             .executeTakeFirst();
 
-        if (list && (list.count as number) >= 100) {
+        if (list && Number(list.count) >= 100) {
             return;
         }
 
@@ -281,14 +280,14 @@ export class FriendServerRepository {
 
         // todo: resolve this when kyseley 0.28 releases .ignore()
         //       https://github.com/kysely-org/kysely/issues/916
-        if (Environment.db.backend === 'sqlite') {
+        if (Environment.db.backend === 'sqlite' || Environment.db.backend === 'postgres') {
             query = query.onConflict(oc => oc.doNothing());
         } else if (Environment.db.backend === 'mysql') {
             query = query.onDuplicateKeyUpdate({
                 value: fromBase37(value37)
             });
         } else {
-            console.error('[Friends] Unknown DB_BACKEND');
+            printError('[Friends]: Unknown DB_BACKEND');
             return;
         }
 

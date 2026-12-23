@@ -1,57 +1,14 @@
 import { WebSocket, WebSocketServer } from 'ws';
 
 import { db, toDbDate } from '#/db/query.js';
+import { CHAT_SWEEP_DELAY_MS, CHAT_SWEEP_INTERVAL_MS, sweepChat } from '#/server/friend/ChatRetention.js';
+import { FriendsClientOpcodes, FriendsServerOpcodes } from '#/server/friend/FriendOpcodes.js';
 import { FriendServerRepository } from '#/server/friend/FriendServerRepository.js';
-import InternalClient from '#/server/InternalClient.js';
+import { INTERNAL_MAX_PAYLOAD } from '#/server/InternalClient.js';
 import { ChatModePrivate } from '#/engine/entity/ChatModes.js';
 import Environment from '#/util/Environment.js';
-import { fromBase37, toBase37 } from '#/util/JString.js';
-import { printInfo } from '#/util/Logger.js';
-
-/**
- * client -> server opcodes for friends server
- */
-export const enum FriendsClientOpcodes {
-    WORLD_CONNECT,
-    FRIENDLIST_ADD,
-    FRIENDLIST_DEL,
-    IGNORELIST_ADD,
-    IGNORELIST_DEL,
-    PLAYER_LOGIN,
-    PLAYER_LOGOUT,
-    PLAYER_CHAT_SETMODE,
-    PRIVATE_MESSAGE,
-    PUBLIC_CHAT_LOG,
-    // temporarily in the friend server (it has a constant connection established)
-    RELAY_MUTE,
-    RELAY_KICK,
-    RELAY_SHUTDOWN,
-    RELAY_BROADCAST,
-    RELAY_TRACK,
-    RELAY_RELOAD,
-    RELAY_CLEARLOGINS,
-    RELAY_CLEARLOGOUTS,
-    RELAY_QUEUESCRIPT
-}
-
-/**
- * server -> client opcodes for friends server
- */
-export const enum FriendsServerOpcodes {
-    UPDATE_FRIENDLIST,
-    UPDATE_IGNORELIST,
-    PRIVATE_MESSAGE,
-    // temporarily in the friend server
-    RELAY_MUTE,
-    RELAY_KICK,
-    RELAY_SHUTDOWN,
-    RELAY_BROADCAST,
-    RELAY_TRACK,
-    RELAY_RELOAD,
-    RELAY_CLEARLOGINS,
-    RELAY_CLEARLOGOUTS,
-    RELAY_QUEUESCRIPT
-}
+import { fromBase37 } from '#/util/JString.js';
+import { printError, printException, printInfo } from '#/util/Logger.js';
 
 // TODO make this configurable (or at least source it from somewhere common)
 const WORLD_PLAYER_LIMIT = 2000;
@@ -71,7 +28,7 @@ export class FriendServer {
     private socketByWorld: Record<number, WebSocket> = {};
 
     constructor() {
-        this.server = new WebSocketServer({ port: Environment.friend.port, host: '0.0.0.0' }, () => {
+        this.server = new WebSocketServer({ port: Environment.friend.port, host: '0.0.0.0', maxPayload: INTERNAL_MAX_PAYLOAD }, () => {
             printInfo(`Friend server listening on port ${Environment.friend.port}`);
         });
 
@@ -88,7 +45,6 @@ export class FriendServer {
 
                     if (type === FriendsClientOpcodes.WORLD_CONNECT) {
                         if (world !== null) {
-                            // console.error('[Friends]: Received WORLD_CONNECT after already connected');
                             return;
                         }
 
@@ -97,28 +53,22 @@ export class FriendServer {
 
                         if (profile === undefined || profile !== this.profile) {
                             socket.close();
-                            console.error(`[Friends]: World ${world} tried to connect with incorrect profile: ${profile}`);
+                            printError(`[Friends]: World ${world} tried to connect with incorrect profile: ${profile}`);
                             return;
                         }
 
                         this.initializeWorld(world, socket);
-
-                        // printDebug(`[Friends]: World ${world} connected`);
                     } else if (type === FriendsClientOpcodes.PLAYER_LOGIN) {
                         if (world === null) {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Received PLAYER_LOGIN before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
                         let privateChat: ChatModePrivate = message.privateChat;
 
                         if (privateChat !== 0 && privateChat !== 1 && privateChat !== 2) {
-                            // console.error(`[Friends]: Player ${fromBase37(username37)} tried to log in with invalid private chat setting ${privateChat}`);
                             privateChat = ChatModePrivate.ON;
                         }
 
@@ -127,11 +77,8 @@ export class FriendServer {
 
                         if (!(await this.repository.register(world, username37, privateChat, message.staffLvl))) {
                             // TODO handle this better?
-                            // console.error(`[Friends]: World ${world} is full`);
                             return;
                         }
-
-                        // printDebug(`[Friends]: Player ${fromBase37(username37)} (${privateChat}) logged in to world ${world}`);
 
                         // notify the player who just logged in about their friends
                         // we can use `socket` here because we know the player is connected to this world
@@ -145,15 +92,9 @@ export class FriendServer {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Received PLAYER_LOGOUT before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
-                        const _username = fromBase37(username37);
-
-                        // printDebug(`[Friends]: Player ${username} logged out of world ${world}`);
 
                         // remove player from previous world, if any
                         this.repository.unregister(username37);
@@ -164,21 +105,14 @@ export class FriendServer {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Received PLAYER_CHAT_SETMODE before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
-                        const _username = fromBase37(username37);
                         let privateChat: ChatModePrivate = message.privateChat;
 
                         if (privateChat !== 0 && privateChat !== 1 && privateChat !== 2) {
-                            // console.error(`[Friends]: Player ${fromBase37(username37)} tried to set chatmode to invalid private chat setting ${privateChat}`);
                             privateChat = ChatModePrivate.ON;
                         }
-
-                        // printDebug(`[Friends]: Player ${username} set chat mode to ${privateChat}`);
 
                         this.repository.setChatMode(username37, privateChat);
                         await this.broadcastWorldToFollowers(username37);
@@ -187,9 +121,6 @@ export class FriendServer {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Received FRIENDLIST_ADD before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
@@ -207,9 +138,6 @@ export class FriendServer {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Received FRIENDLIST_DEL before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
@@ -224,9 +152,6 @@ export class FriendServer {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Received IGNORELIST_ADD before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
@@ -241,9 +166,6 @@ export class FriendServer {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Received IGNORELIST_DEL before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
@@ -258,9 +180,6 @@ export class FriendServer {
                             world = message.world as number;
 
                             this.initializeWorld(world, socket);
-
-                            // console.error('[Friends]: Recieved PRIVATE_MESSAGE before WORLD_CONNECT');
-                            // return;
                         }
 
                         const username37 = BigInt(message.username37);
@@ -395,10 +314,10 @@ export class FriendServer {
                             );
                         }
                     } else {
-                        console.error(`[Friend]: Unknown message type=${type}`);
+                        printError(`[Friends]: Unknown message type=${type}`);
                     }
                 } catch (err) {
-                    console.error(err);
+                    printException('[Friends]: Failed to handle message', err);
                 }
             });
 
@@ -407,7 +326,34 @@ export class FriendServer {
         });
     }
 
-    async start() {}
+    async start() {
+        // a minute in, so a friend server that is about to fall over on boot
+        // does not spend its one act deleting rows
+        setTimeout(() => {
+            void this.sweepChat();
+            // unref'd like the timeout: the websocket server is what should
+            // decide this process is still alive, not a retention timer
+            setInterval(() => void this.sweepChat(), CHAT_SWEEP_INTERVAL_MS).unref();
+        }, CHAT_SWEEP_DELAY_MS).unref();
+    }
+
+    /**
+     * Delete chat older than the retention window, in batches.
+     *
+     * The rule and the loop are {@link ChatRetention}'s, which is what lets a
+     * test drive them; this is the timer's end of it.
+     *
+     * It catches for itself: there is no caller to catch for a timer, and an
+     * unhandled rejection here would take the friend server down and with it
+     * every world's friends list.
+     */
+    private async sweepChat() {
+        try {
+            printInfo((await sweepChat(db)).message);
+        } catch (err) {
+            console.error(err);
+        }
+    }
 
     private async initializeWorld(world: number, socket: WebSocket) {
         if (this.socketByWorld[world]) {
@@ -491,196 +437,6 @@ export class FriendServer {
                 targetUsername37: target.toString(),
                 staffLvl,
                 pmId,
-                chat
-            })
-        );
-    }
-}
-
-export class FriendClient extends InternalClient {
-    nodeId: number = 0;
-    profile: string;
-
-    constructor(nodeId: number) {
-        super(Environment.friend.host, Environment.friend.port);
-
-        this.nodeId = nodeId;
-        this.profile = Environment.node.profile;
-    }
-
-    public async worldConnect() {
-        await this.connect();
-
-        if (!this.ws || !this.wsr || !this.wsr.checkIfWsLive()) {
-            return;
-        }
-
-        this.ws.send(
-            JSON.stringify({
-                type: FriendsClientOpcodes.WORLD_CONNECT,
-                world: this.nodeId,
-                profile: this.profile
-            })
-        );
-    }
-
-    public async playerLogin(username: string, privateChat: number, staffLvl: number) {
-        await this.connect();
-
-        if (!this.ws || !this.wsr || !this.wsr.checkIfWsLive()) {
-            return;
-        }
-
-        this.ws.send(
-            JSON.stringify({
-                type: FriendsClientOpcodes.PLAYER_LOGIN,
-                world: this.nodeId,
-                username37: toBase37(username).toString(),
-                privateChat,
-                staffLvl
-            })
-        );
-    }
-
-    public async playerLogout(username: string) {
-        await this.connect();
-
-        if (!this.ws || !this.wsr || !this.wsr.checkIfWsLive()) {
-            return;
-        }
-
-        this.ws.send(
-            JSON.stringify({
-                type: FriendsClientOpcodes.PLAYER_LOGOUT,
-                world: this.nodeId,
-                username37: toBase37(username).toString()
-            })
-        );
-    }
-
-    public async playerFriendslistAdd(username: string, target: bigint) {
-        await this.connect();
-
-        if (!this.ws || !this.wsr || !this.wsr.checkIfWsLive()) {
-            return;
-        }
-
-        this.ws.send(
-            JSON.stringify({
-                type: FriendsClientOpcodes.FRIENDLIST_ADD,
-                world: this.nodeId,
-                username37: toBase37(username).toString(),
-                targetUsername37: target.toString()
-            })
-        );
-    }
-
-    public async playerFriendslistRemove(username: string, target: bigint) {
-        await this.connect();
-
-        if (!this.ws || !this.wsr || !this.wsr.checkIfWsLive()) {
-            return;
-        }
-
-        this.ws.send(
-            JSON.stringify({
-                type: FriendsClientOpcodes.FRIENDLIST_DEL,
-                world: this.nodeId,
-                username37: toBase37(username).toString(),
-                targetUsername37: target.toString()
-            })
-        );
-    }
-
-    public async playerIgnorelistAdd(username: string, target: bigint) {
-        await this.connect();
-
-        if (!this.ws || !this.wsr || !this.wsr.checkIfWsLive()) {
-            return;
-        }
-
-        this.ws.send(
-            JSON.stringify({
-                type: FriendsClientOpcodes.IGNORELIST_ADD,
-                world: this.nodeId,
-                username37: toBase37(username).toString(),
-                targetUsername37: target.toString()
-            })
-        );
-    }
-
-    public async playerIgnorelistRemove(username: string, target: bigint) {
-        await this.connect();
-
-        if (!this.ws || !this.wsr || !this.wsr.checkIfWsLive()) {
-            return;
-        }
-
-        this.ws.send(
-            JSON.stringify({
-                type: FriendsClientOpcodes.IGNORELIST_DEL,
-                world: this.nodeId,
-                username37: toBase37(username).toString(),
-                targetUsername37: target.toString()
-            })
-        );
-    }
-
-    public async playerChatSetMode(username: string, privateChatMode: ChatModePrivate) {
-        await this.connect();
-
-        if (!this.ws || !this.wsr || !this.wsr.checkIfWsLive()) {
-            return;
-        }
-
-        this.ws.send(
-            JSON.stringify({
-                type: FriendsClientOpcodes.PLAYER_CHAT_SETMODE,
-                world: this.nodeId,
-                username37: toBase37(username).toString(),
-                privateChat: privateChatMode
-            })
-        );
-    }
-
-    public async privateMessage(username: string, staffLvl: number, pmId: number, target: bigint, chat: string, coord: number) {
-        await this.connect();
-
-        if (!this.ws || !this.wsr || !this.wsr.checkIfWsLive()) {
-            return;
-        }
-
-        this.ws.send(
-            JSON.stringify({
-                type: FriendsClientOpcodes.PRIVATE_MESSAGE,
-                world: this.nodeId,
-                profile: this.profile,
-                nodeTime: Date.now(),
-                username37: toBase37(username).toString(),
-                targetUsername37: target.toString(),
-                staffLvl,
-                pmId,
-                chat,
-                coord
-            })
-        );
-    }
-
-    async publicMessage(session_uuid: string, coord: number, chat: string) {
-        await this.connect();
-
-        if (!this.ws || !this.wsr || !this.wsr.checkIfWsLive()) {
-            return;
-        }
-
-        this.ws.send(
-            JSON.stringify({
-                type: FriendsClientOpcodes.PUBLIC_CHAT_LOG,
-                nodeId: this.nodeId,
-                profile: this.profile,
-                nodeTime: Date.now(),
-                session_uuid,
-                coord,
                 chat
             })
         );
