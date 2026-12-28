@@ -7,7 +7,7 @@ import { disabledPlugins, readPluginsConfig } from '#/plugins/Settings.js';
 import Environment from '#/util/Environment.js';
 
 /**
- * Places the npcs that content plugins declare under `"spawns"` in their plugin.json.
+ * Places the npcs and locs that content plugins declare under `"spawns"` in their plugin.json.
  *
  * World placement is otherwise a map edit: npc spawns live in the region's `.jm2`, an upstream
  * file, so every plugin that placed something would carry a seam in a different map square. A
@@ -17,7 +17,7 @@ import Environment from '#/util/Environment.js';
  * It is an engine plugin itself, built only on the public API, which is also the proof that the
  * API is enough to write one.
  */
-type DeclaredSpawn = { npc: string; coord: string };
+type DeclaredSpawn = { npc?: string; loc?: string; coord: string; shape?: number; angle?: number };
 
 function pluginsDir(): string {
     return path.resolve(Environment.build.srcDir, 'scripts', 'plugins');
@@ -58,25 +58,29 @@ export function readDeclaredSpawns(): { plugin: string; spawn: DeclaredSpawn }[]
 export default definePlugin({
     name: 'content_spawns',
     api: '^1.0',
-    description: 'Places npcs that content plugins declare under "spawns" in plugin.json.',
+    description: 'Places npcs and locs that content plugins declare under "spawns" in plugin.json.',
 
     onWorldReady(ctx) {
-        let placed = 0;
+        let npcs = 0;
+        let locs = 0;
 
         for (const { plugin, spawn } of readDeclaredSpawns()) {
+            const what = spawn.npc ?? spawn.loc ?? '?';
             const coord = parseCoordLiteral(spawn.coord);
             if (!coord) {
-                ctx.warn(`${plugin}: "${spawn.coord}" is not a level_mx_mz_lx_lz coordinate, skipping ${spawn.npc}`);
+                ctx.warn(`${plugin}: "${spawn.coord}" is not a level_mx_mz_lx_lz coordinate, skipping ${what}`);
                 continue;
             }
 
-            if (ctx.spawnNpc(spawn.npc, coord)) {
-                placed++;
+            if (spawn.npc && ctx.spawnNpc(spawn.npc, coord)) {
+                npcs++;
+            } else if (spawn.loc && ctx.spawnLoc(spawn.loc, coord, { shape: spawn.shape, angle: spawn.angle })) {
+                locs++;
             }
         }
 
-        if (placed > 0) {
-            ctx.log(`placed ${placed} npc(s) declared by content plugins`);
+        if (npcs + locs > 0) {
+            ctx.log(`placed ${npcs} npc(s) and ${locs} loc(s) declared by content plugins`);
         }
     }
 });

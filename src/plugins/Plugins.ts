@@ -1,7 +1,7 @@
 import type Player from '#/engine/entity/Player.js';
 import type { EnginePlugin, PluginContext } from '#/plugins/api.js';
 import { PLUGIN_API_VERSION, satisfies } from '#/plugins/ApiVersion.js';
-import { createContext, wrapPlayer } from '#/plugins/Context.js';
+import { createContext, restoreKeptLocs, wrapPlayer } from '#/plugins/Context.js';
 import { disabledPlugins, readPluginsConfig, resolveSettings, validateSchema } from '#/plugins/Settings.js';
 import ContentSpawns from '#/plugins/content_spawns/ContentSpawns.js';
 import IdleTimeout from '#/plugins/idle_timeout/IdleTimeout.js';
@@ -124,6 +124,8 @@ export default {
                 }
             }
         }
+
+        restoreKeptLocs();
 
         for (const entry of plugins) {
             const hook = entry.plugin.onCycle;

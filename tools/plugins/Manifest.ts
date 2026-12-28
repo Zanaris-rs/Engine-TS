@@ -47,17 +47,33 @@ export type Manifest = {
     requires?: Record<string, string>;
     /** What a server owner may tune. Compiled to `^<plugin>_<setting>` constants. */
     settings?: SettingsSchema;
-    /** Npcs placed in the world without a map edit. */
+    /** Npcs and locs placed in the world without a map edit. */
     spawns?: Spawn[];
+    /**
+     * Upstream scripts this plugin replaces, as `"[trigger,subject]": "<hash>"`. The hash is of
+     * upstream's script as the plugin's author last read it; a different hash stops the sync, so
+     * a changed upstream script is re-read rather than silently replaced. Since API 1.1.
+     */
+    overrides?: Record<string, string>;
     assets?: AssetSource[];
 };
 
-export type Spawn = {
-    /** An npc config name - the plugin's own or any existing one. */
-    npc: string;
-    /** RuneScript coord literal, `level_mx_mz_lx_lz`. */
-    coord: string;
-};
+export type Spawn =
+    | {
+          /** An npc config name - the plugin's own or any existing one. */
+          npc: string;
+          /** RuneScript coord literal, `level_mx_mz_lx_lz`. */
+          coord: string;
+      }
+    | {
+          /** A loc config name. Since API 1.1. */
+          loc: string;
+          coord: string;
+          /** 0-22, default 10 (a centrepiece). */
+          shape?: number;
+          /** 0-3, default 0. */
+          angle?: number;
+      };
 
 export type ManifestProblem = { plugin: string; message: string; hint?: string };
 
@@ -158,12 +174,39 @@ export function validateManifests(enabled: (plugin: string) => boolean): { manif
         if (manifest.spawns !== undefined && !Array.isArray(manifest.spawns)) {
             problems.push({ plugin, message: '"spawns" must be a list of { npc, coord }' });
         }
-        for (const spawn of Array.isArray(manifest.spawns) ? manifest.spawns : []) {
-            if (typeof spawn?.npc !== 'string' || spawn.npc.length === 0) {
-                problems.push({ plugin, message: `a spawn has no npc name: ${JSON.stringify(spawn)}` });
+        for (const spawn of (Array.isArray(manifest.spawns) ? manifest.spawns : []) as Record<string, unknown>[]) {
+            const isNpc = typeof spawn?.npc === 'string' && spawn.npc.length > 0;
+            const isLoc = typeof spawn?.loc === 'string' && spawn.loc.length > 0;
+            if (isNpc === isLoc) {
+                problems.push({ plugin, message: `a spawn needs exactly one of "npc" or "loc": ${JSON.stringify(spawn)}` });
+            }
+            if (isLoc) {
+                const shape = spawn.shape ?? 10;
+                const angle = spawn.angle ?? 0;
+                if (!Number.isInteger(shape) || (shape as number) < 0 || (shape as number) > 22) {
+                    problems.push({ plugin, message: `loc spawn ${spawn.loc}: shape ${JSON.stringify(shape)} is not 0-22` });
+                }
+                if (!Number.isInteger(angle) || (angle as number) < 0 || (angle as number) > 3) {
+                    problems.push({ plugin, message: `loc spawn ${spawn.loc}: angle ${JSON.stringify(angle)} is not 0-3` });
+                }
             }
             if (typeof spawn?.coord !== 'string' || parseCoordLiteral(spawn.coord) === null) {
                 problems.push({ plugin, message: `spawn coord ${JSON.stringify(spawn?.coord)} is not level_mx_mz_lx_lz`, hint: 'copy it from ::~pos, e.g. "0_51_60_30_42"' });
+            }
+        }
+
+        if (manifest.overrides !== undefined) {
+            const ok = typeof manifest.overrides === 'object' && manifest.overrides !== null && !Array.isArray(manifest.overrides);
+            for (const [header, hash] of ok ? Object.entries(manifest.overrides) : []) {
+                if (!/^\[[a-z0-9_]+,[^\]]+\]$/.test(header)) {
+                    problems.push({ plugin, message: `override "${header}" is not a script header like "[label,cut_tree]"` });
+                }
+                if (typeof hash !== 'string' || !/^[0-9a-f]{10}$/.test(hash)) {
+                    problems.push({ plugin, message: `override ${header}: "${String(hash)}" is not a 10-digit hash`, hint: 'npx tsx tools/plugins/Overrides.ts hash "<header>"' });
+                }
+            }
+            if (!ok) {
+                problems.push({ plugin, message: '"overrides" must be an object of "[trigger,subject]": "<hash>"' });
             }
         }
 

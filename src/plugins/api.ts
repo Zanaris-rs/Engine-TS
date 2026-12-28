@@ -32,6 +32,13 @@ export type SpawnOptions = {
     respawn?: boolean;
 };
 
+export type LocSpawnOptions = {
+    /** Loc shape, 0-22. Defaults to 10, a centrepiece. */
+    shape?: number;
+    /** 0-3, a quarter turn each. Defaults to 0. */
+    angle?: number;
+};
+
 export interface PluginContext<S extends SettingsSchema = SettingsSchema> {
     readonly name: string;
     readonly settings: SettingsOf<S>;
@@ -48,6 +55,12 @@ export interface PluginContext<S extends SettingsSchema = SettingsSchema> {
      * is members-only on a free world - a spawn list is not worth crashing a world over.
      */
     spawnNpc(npc: string, coord: Coord, options?: SpawnOptions): boolean;
+    /**
+     * Place a loc by config name for the rest of the run, with its collision. Added at run time,
+     * so the client does not draw it on the minimap. Returns false, and warns, on an unknown name
+     * or a shape or angle out of range. Since API 1.1.
+     */
+    spawnLoc(loc: string, coord: Coord, options?: LocSpawnOptions): boolean;
 }
 
 export interface EnginePlugin<S extends SettingsSchema = SettingsSchema> {

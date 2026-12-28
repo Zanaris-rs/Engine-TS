@@ -78,6 +78,33 @@ First line inside the `try` in `cycle()`:
             Plugins.onCycle(this.currentTick); // @plugin-hook
 ```
 
+### `tools/pack/script/Compiler.ts` (API 1.1, script overrides)
+
+```ts
+import { readBuildPlan, scriptOverrideRoot } from '#tools/plugins/BuildPlan.js'; // @plugin-hook
+```
+
+In `compile()`, just before `CompileServerScript`, and the source path it is given:
+
+```ts
+    // @plugin-hook: plugin script overrides compile a staged copy of the tree (API 1.1)
+    const pluginRoot = scriptOverrideRoot(src, out);
+    ...
+        sourcePaths: [pluginRoot ?? `${src}/scripts`],
+```
+
+In `compileScripts()`, after the varbit line of the fingerprint:
+
+```ts
+    h.update(readBuildPlan(b.src).text); // @plugin-hook: which scripts plugins override (API 1.1)
+```
+
+### `tools/pack/config/Configs.ts` (API 1.1, config patches)
+
+The import, `patchConfigText(...)` around `b.readText(file)` in `encodeFile()`, the
+`changedPatchFiles` lookup and dirty loop in `packConfigs()`, and storing `fp/plugin-plan` after
+the type loop: five marked lines.
+
 ## Plugins
 
 - **`idle_timeout`** — the real feature. Idleness is measured by the *client*: it sends

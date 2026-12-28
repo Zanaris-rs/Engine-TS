@@ -25,6 +25,17 @@ const SEAM_MANIFEST: { file: string; markers: number; hint: string }[] = [
         hint: 'import Plugins, then `Plugins.onCycle(this.currentTick);` as the first line inside the try in cycle()'
     },
     {
+        // packer seams (API 1.1): the packer reads scripts/plugins/_generated/build.json and nothing else
+        file: 'tools/pack/script/Compiler.ts',
+        markers: 3,
+        hint: 'import readBuildPlan + scriptOverrideRoot; compile `scriptOverrideRoot(src, out) ?? `${src}/scripts`` as the source path; hash readBuildPlan(b.src).text into the script fingerprint'
+    },
+    {
+        file: 'tools/pack/config/Configs.ts',
+        markers: 5,
+        hint: 'import from BuildPlan; wrap b.readText(file) in patchConfigText in encodeFile; mark changedPatchFiles dirty in packConfigs; store fp/plugin-plan after the type loop'
+    },
+    {
         // content seams: RuneScript triggers are single-owner, so core has to call the generated
         // dispatcher for plugins to react to login or logout at all
         file: '../content/scripts/login_logout/login.rs2',

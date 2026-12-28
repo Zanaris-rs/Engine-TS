@@ -1,19 +1,24 @@
-# Plugin API 1.0
+# Plugin API 1.1
 
 The contract between this server and the plugins that run on it. A plugin written against
-`"api": "^1.0"` keeps working on any server whose `PLUGIN_API_VERSION` is 1.x. The version lives in
+`"api": "^1.1"` keeps working on any server whose `PLUGIN_API_VERSION` is 1.x. The version lives in
 `src/plugins/ApiVersion.ts`.
 
 The API has three layers:
 
 | layer | written in | who writes it | what it reaches |
 | --- | --- | --- | --- |
-| **manifest** | `plugin.json` | everyone | identity, target revision and API, settings, spawns, assets |
+| **manifest** | `plugin.json` | everyone | identity, target revision and API, settings, spawns, overrides, assets |
 | **content API** | RuneScript and configs | community content: bosses, quests, items | the game's own script commands, plus the hooks below |
 | **engine API** | TypeScript | server operators, reviewed code | the `ctx` facade in `src/plugins/api.ts` |
 
 Most plugins need only the first two. A boss is configs, scripts and a manifest, and runs on any
-server with this tooling. `content/scripts/plugins/kharzul` is a complete example.
+server with this tooling. `content/scripts/plugins/kharzul` is a complete example of new content;
+`content/scripts/plugins/timber` is one of changing upstream's, through a script override, a
+config patch and two loc spawns.
+
+**What changed in 1.1:** loc spawns, `ctx.spawnLoc`, script overrides and config patches. All are
+additions, so a 1.0 plugin runs unchanged.
 
 ## Versioning
 
@@ -61,7 +66,8 @@ in CI and before every build.
 | `tier` | no | `content` (default) or `engine`. Says which layers it uses, for reviewers. |
 | `requires` | no | Other plugins it needs, each with a version range. |
 | `settings` | no | Operator-tunable values. See below. |
-| `spawns` | no | Npcs to place in the world. See below. |
+| `spawns` | no | Npcs and locs to place in the world. See below. |
+| `overrides` | no | Upstream scripts this plugin replaces, each with the hash of upstream's version. See [Script overrides](#script-overrides). Since 1.1. |
 | `assets` | no | Models imported from the installer's own content checkout. See `content/PLUGINS.md`. |
 
 ### Settings
@@ -102,7 +108,10 @@ if (random($rate) = 0) { ... }
 ### Spawns
 
 ```json
-"spawns": [{ "npc": "kharzul", "coord": "0_51_60_38_40" }]
+"spawns": [
+    { "npc": "kharzul", "coord": "0_51_60_38_40" },
+    { "loc": "mapletree", "coord": "0_42_54_36_46", "shape": 10, "angle": 0 }
+]
 ```
 
 `coord` is RuneScript's own literal (`level_mx_mz_lx_lz`), so a position can be copied straight out
@@ -113,6 +122,17 @@ the same way the map loader does: it respawns on the npc's own `respawnrate`, an
 Without this, placing an npc is an edit to the region's `.jm2` map file. That is an upstream file,
 so every plugin would carry a merge conflict in a different map square. A disabled plugin's spawns
 are skipped. A members npc is skipped on a free world.
+
+A loc spawn (since 1.1) takes a loc config name; `shape` defaults to 10, a centrepiece, and `angle`
+to 0. It is added with its collision once the world is up and stays for the whole run. Content
+treats it like a map loc: a spawned tree can be cut, turns into its stump, and grows back on the
+tree's own respawn time. Verification fails if the tile already holds an upstream loc of any kind,
+ground decoration included, so a spawn can never seal a doorway or stack on a fence.
+
+A loc added at run time is sent to each player who loads its area, so the client does not draw it
+on the minimap or blend its lighting with the ground. That is fine for tens or hundreds of locs;
+past that, or for anything that needs a minimap icon, a map edit is the honest tool (see
+[The world](#the-world-proposed-for-11)).
 
 ## The content API
 
@@ -217,6 +237,7 @@ on every upstream refactor.
 | `ctx.broadcast(msg)` | a game message to everyone online |
 | `ctx.players()`, `ctx.findPlayer(username)` | players online, as `PluginPlayer` |
 | `ctx.spawnNpc(npc, coord, { respawn })` | place an npc by config name. Returns `false` and warns on an unknown name |
+| `ctx.spawnLoc(loc, coord, { shape, angle })` | place a loc by config name for the rest of the run, with its collision. If content changes it (a tree to a stump), it is restored on the tick after the change times out, as a map loc reverts. Returns `false` and warns on an unknown name or a shape or angle out of range. Since 1.1 |
 
 `PluginPlayer`: `username`, `displayName`, `coord`, `staffLevel`, `message(text)`,
 `requestLogout()`. The same player is always the same object, so a `WeakMap` keyed on it is a safe
@@ -234,10 +255,92 @@ Each hook call is wrapped. A plugin that throws is logged and the world carries 
 errors the plugin is switched off for the rest of the run, so one bug cannot fill the log every
 tick.
 
+## Changing upstream content (1.1)
+
+Every RuneScript trigger has exactly one owner. Woodcutting owns `[oploc1,_tree]`, and a second
+definition is a compile error, so the hooks above let a plugin *react* to the game but never
+*change* it. 1.1 adds two ways to change it, both applied by the packer at build time. Upstream's
+files never change in git, so a Lost City sync merges as cleanly as it did before.
+
+Both follow one rule: **a plugin records what it expected upstream to say.** When a revision
+changes what a plugin replaced, the sync and the build stop and name it. Nothing is overwritten
+silently, and the fix is to re-read the one script or config upstream changed.
+
+### Script overrides
+
+A plugin replaces an upstream script by defining it in its own `.rs2` files and listing its
+header, with a hash of upstream's version, in the manifest:
+
+```json
+"overrides": { "[label,get_logs]": "5bfcad4105" }
+```
+
+```
+// content/scripts/plugins/timber/scripts/timber.rs2
+[label,get_logs](dbrow $data, obj $axe)
+...
+```
+
+- **Get the hash** with `npx tsx tools/plugins/Overrides.ts hash "[label,get_logs]"`.
+  `Overrides.ts show` prints upstream's script and the file and line it is in, which is where an
+  override starts: copy it, then change it.
+- **A script runs from its header to the next header.** Trailing blank and comment lines belong to
+  what follows. The hash ignores trailing whitespace on each line and nothing else.
+- **The signature must match** for anything that calls it. An override is a replacement, so
+  `@get_logs($data, $axe)` elsewhere in upstream keeps calling it with the same arguments.
+- **How it compiles.** The compiler parses every file under its source path, and its own exclude
+  list only drops a file's *output*, not its triggers, so the packer cannot simply exclude
+  upstream's file. Instead it compiles a staged mirror of `content/scripts` under
+  `engine/data/pack/.build/plugin-overrides/`: every `.rs2` and `.macro` hard-linked (copied where
+  the filesystem refuses), and each file holding an overridden script written with that script
+  blanked, line count kept. Script file names in errors and in the packed output are unchanged.
+  With no overrides the packer compiles `content/scripts` as it always has.
+- **One owner still.** Two plugins overriding one script fail the sync, naming both.
+- **Override as little as possible.** An override is the plugin taking ownership of a script, and
+  every Lost City change to it is a re-read. Override the label that does the work (`get_logs`),
+  not the trigger that dispatches to it.
+
+### Config patches
+
+A plugin changes properties of upstream configs, or dbrows, with a `.patch` file in its `configs/`
+folder:
+
+```
+// content/scripts/plugins/timber/configs/maple.patch
+[dbrow maple_tree_table]
+- data=successchance,rune_axe,28,87
++ data=successchance,rune_axe,35,109
+```
+
+- `[type name]` names one upstream config: `[obj rune_axe]`, `[npc goblin]`, `[dbrow ...]`. Any type
+  in the packer's config order can be patched.
+- `-` lines name a property line exactly as upstream has it. `+` lines go where the first removed
+  line was, or at the end of the config.
+- A `-` line that upstream no longer has, or a config upstream no longer defines, stops the sync
+  and the build with the patch file, line and config.
+- Two plugins patching the same config fail the sync, naming both. A plugin's *own* configs need no
+  patch; they are its files.
+- **How it applies.** The packer patches a config file's text as it reads it, before parsing, so
+  a patched file behaves exactly as if upstream had written it that way. A changed patch re-encodes
+  only the files it touches.
+
+### The build plan
+
+`SyncPluginPacks.ts` works out the overrides and patches of every enabled plugin, checks them
+against upstream, and writes them to `content/scripts/plugins/_generated/build.json`, which is
+committed with the other generated files. The packer reads only that file, through two seams
+(`tools/pack/script/Compiler.ts` and `tools/pack/config/Configs.ts`), so the packer never needs to
+know what a plugin is. Disabling a plugin and re-syncing removes its overrides and patches.
+
+`SyncPluginPacks.ts --check` and `VerifyPluginPacks.ts` fail when `build.json` is out of date or
+any override or patch no longer matches upstream. The packer re-checks each override's hash as it
+stages, so a build run after a Lost City sync but before a plugin resync stops rather than
+compiling the plugin's script over a changed upstream.
+
 ## The world (proposed for 1.1)
 
-**Status: design only. Nothing in this section is implemented yet.** It is all additive, so it
-ships as API 1.1, and 1.0 plugins are unaffected.
+**Status: loc spawns are implemented (see [Spawns](#spawns)). New map squares and map patches
+are design only.** All of it is additive, and 1.0 plugins are unaffected.
 
 A plugin can change the world in three ways. Pick the lightest that does the job:
 
@@ -270,7 +373,7 @@ x 29–56, z 20–161, using map ids 0–1109.
 
 ### Loc spawns
 
-`spawns` accepts locs as well as npcs:
+**Implemented in 1.1**; the reference is [Spawns](#spawns). `spawns` accepts locs as well as npcs:
 
 ```json
 "spawns": [
@@ -281,8 +384,8 @@ x 29–56, z 20–161, using map ids 0–1109.
 
 `shape` defaults to 10, a centrepiece; `angle` defaults to 0. `content_spawns` adds each loc once
 the world is up, with its collision, and it lasts as long as the world does. Verification fails if
-the loc would overlap a blocking upstream loc or block a tile that upstream left walkable. That
-stops a forge sealing a doorway.
+the tile already holds any upstream loc. That stops a forge sealing a doorway. (It does not yet
+check that the loc leaves upstream's paths open around it; place blocking locs with care.)
 
 A loc added at run time is sent to each player who loads its area, and the client does not draw it
 on the minimap or blend its lighting with the ground. Both are fine for tens or hundreds of locs.
@@ -350,13 +453,13 @@ OBJ+ 0 13 33: bronze_bar 1                        # a ground item
 editor, then run `npx tsx tools/plugins/MapPatch.ts diff <original> <edited> > m50_50.patch`.
 `MapPatch.ts apply` and `MapPatch.ts check` run the same code the build does, for one square.
 
-**The seam.** Map patches cost one new seam, in the packer's map reader
-(`tools/pack/map/Maps.ts`), which takes API 1.1 to eight seams. New squares and loc spawns add
+**The seam.** Map patches would cost one more seam, in the packer's map reader
+(`tools/pack/map/Maps.ts`), which would take the API to ten seams. New squares and loc spawns add
 none: the squares are new files, and the spawns run from `content_spawns`.
 
 ### Verification added in 1.1
 
-`VerifyPluginPacks.ts` gains these checks:
+`VerifyPluginPacks.ts` gains these checks (1 and 5 are implemented for loc spawns):
 
 1. Every loc spawn's tile is free, and the loc does not block a walkable upstream path.
 2. Every plugin square lies outside upstream's map, inside the plugin map range, and is pinned in
@@ -368,8 +471,9 @@ none: the squares are new files, and the spawns run from `content_spawns`.
 ## Seams
 
 A seam is a line in an upstream file that calls into the plugin layer. Every one is marked
-`// @plugin-hook` and listed in `tools/plugins/VerifySeams.ts`, which CI runs. API 1.0 has seven
-seams: three in the engine (`onIdleTimer`, `onLogin`, `onCycle`) and four in content (the `login`,
+`// @plugin-hook` and listed in `tools/plugins/VerifySeams.ts`, which CI runs. API 1.1 has nine
+seams: three in the engine (`onIdleTimer`, `onLogin`, `onCycle`), two in the packer (script
+overrides in `Compiler.ts`, config patches in `Configs.ts`), and four in content (the `login`,
 `logout` and `npc_death` dispatchers, plus the plugin check in the content workflow).
 
 `onWorldReady` and declared spawns need no seam of their own, because both run from the first
@@ -385,4 +489,7 @@ permanent cost the plugin layer puts on every upstream merge.
 - The `testkit` plugin's debug commands drive a plugin from a bot or by hand: `::~npchurt <npc>
   <amount>` damages the nearest npc as if you had hit it, so its own phase and death scripts run.
   `::~heal` restores hitpoints and prayer.
-- 04bot's `kharzul` scenario is a worked example of an end-to-end boss test.
+- 04bot's `kharzul` scenario is a worked example of an end-to-end boss test, and its `timber`
+  scenario of one for overrides, patches and loc spawns: it reads the patched maple back with
+  `::~timber`, finds both spawned maples, fells one for the override's windfall log, and waits for
+  it to grow back.

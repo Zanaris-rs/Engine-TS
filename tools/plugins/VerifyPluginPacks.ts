@@ -5,6 +5,9 @@ import Environment from '#/util/Environment.js';
 import IdPack from '#tools/pack/core/IdPack.js';
 import { PLUGIN_ID_BASE, PLUGIN_ID_CEILING, PLUGIN_PACK_TYPES } from '#tools/plugins/PluginIds.js';
 import { readOb2 } from '#tools/plugins/Ob2.js';
+import { upstreamLocAt } from '#tools/plugins/UpstreamMap.js';
+import { makeBuildPlan, PLAN_FILE, serializePlan } from '#tools/plugins/BuildPlan.js';
+import { parseCoordLiteral } from '#/plugins/Coord.js';
 import { pluginStates } from '#tools/plugins/GenerateContent.js';
 import { validateManifests } from '#tools/plugins/Manifest.js';
 import { PluginEntry, findDrift, headroom, listPlugins, modelsRoot, packPath, readFragments, readLock, resolve, upstreamRef } from '#tools/plugins/PluginPacks.js';
@@ -64,19 +67,48 @@ for (const [name, manifest] of manifests) {
     }
 }
 
-// declared spawns name an npc that exists, here or upstream
-const npcNames = new Set(
-    fs
-        .readFileSync(packPath('npc'), 'utf8')
-        .split('\n')
-        .map(line => line.split('=')[1]?.trim())
-        .filter(Boolean)
-);
+// declared spawns name an npc or loc that exists, here or upstream; a loc never lands on a
+// tile where the upstream map already has one
+const packNames = (type: 'npc' | 'loc') =>
+    new Set(
+        fs
+            .readFileSync(packPath(type), 'utf8')
+            .split('\n')
+            .map(line => line.split('=')[1]?.trim())
+            .filter(Boolean)
+    );
+const npcNames = packNames('npc');
+const locNames = packNames('loc');
 for (const [name, manifest] of manifests) {
-    for (const spawn of Array.isArray(manifest.spawns) ? manifest.spawns : []) {
+    for (const spawn of (Array.isArray(manifest.spawns) ? manifest.spawns : []) as Record<string, unknown>[]) {
         if (typeof spawn?.npc === 'string' && !npcNames.has(spawn.npc)) {
             fail(`${name}: spawns "${spawn.npc}", which is not an npc`, 'declare it in plugin.pack and give it a .npc config, or use an existing npc name');
         }
+        if (typeof spawn?.loc === 'string') {
+            if (!locNames.has(spawn.loc)) {
+                fail(`${name}: spawns "${spawn.loc}", which is not a loc`, 'declare it in plugin.pack and give it a .loc config, or use an existing loc name');
+            }
+            const coord = typeof spawn.coord === 'string' ? parseCoordLiteral(spawn.coord) : null;
+            const clash = coord ? upstreamLocAt(coord.level, coord.x, coord.z) : null;
+            if (clash) {
+                fail(`${name}: loc spawn ${spawn.loc} at ${spawn.coord} lands on an upstream loc (${clash})`, 'move it to an empty tile');
+            }
+        }
+    }
+}
+// API 1.1: overrides and config patches still match upstream
+{
+    const contentDir = path.resolve(Environment.build.srcDir);
+    const inputs = [...manifests.entries()].filter(([name]) => states.get(name)).map(([name, manifest]) => ({ name, dir: path.join(contentDir, 'scripts', 'plugins', name), overrides: manifest.overrides ?? {} }));
+    const { plan, problems: planProblems } = makeBuildPlan(contentDir, inputs);
+    for (const problem of planProblems) {
+        fail(problem, 'see "Script overrides" and "Config patches" in PLUGIN_API.md');
+    }
+    const planFile = path.join(contentDir, PLAN_FILE);
+    if (planProblems.length === 0 && (fs.existsSync(planFile) ? fs.readFileSync(planFile, 'utf8') : '') !== serializePlan(plan)) {
+        fail(`${PLAN_FILE} is out of date`, 'run: npx tsx tools/plugins/SyncPluginPacks.ts');
+    } else if (planProblems.length === 0 && plan.overrides.length + plan.patches.length > 0) {
+        ok(`${plan.overrides.length} script override(s) and ${plan.patches.length} config patch(es) match upstream`);
     }
 }
 for (const problem of [...pluginStates().values()].flatMap(s => s.problems)) {

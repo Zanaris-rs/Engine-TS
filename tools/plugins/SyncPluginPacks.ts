@@ -1,6 +1,11 @@
 import fs from 'fs';
+import path from 'path';
 
-import { write as generateContent } from '#tools/plugins/GenerateContent.js';
+import Environment from '#/util/Environment.js';
+import { makeBuildPlan, PLAN_FILE, serializePlan } from '#tools/plugins/BuildPlan.js';
+import { readManifest } from '#tools/plugins/Manifest.js';
+
+import { pluginStates, write as generateContent } from '#tools/plugins/GenerateContent.js';
 import { listPlugins, findDrift, headroom, packPath, readFragments, readLock, resolve, upstreamRef, writeLock } from '#tools/plugins/PluginPacks.js';
 
 const check = process.argv.includes('--check');
@@ -45,11 +50,47 @@ if (!check) {
     }
 }
 
+// API 1.1: script overrides and config patches, checked against upstream and written for the packer
+{
+    const contentDir = path.resolve(Environment.build.srcDir);
+    const enabled = new Set(
+        pluginStates()
+            .filter(s => s.enabled)
+            .map(s => s.name)
+    );
+    const inputs = plugins.filter(name => enabled.has(name)).map(name => ({ name, dir: path.join(contentDir, 'scripts', 'plugins', name), overrides: readManifest(name)?.overrides ?? {} }));
+    const { plan, problems } = makeBuildPlan(contentDir, inputs);
+
+    for (const problem of problems) {
+        console.error(`PLAN   ${problem}`);
+    }
+    if (problems.length > 0) {
+        console.error('\nA plugin override or config patch no longer matches upstream. Nothing was written.');
+        process.exit(1);
+    }
+
+    const file = path.join(contentDir, PLAN_FILE);
+    const expected = serializePlan(plan);
+    const actual = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    if (expected !== actual) {
+        if (check) {
+            console.error(`DRIFT  ${PLAN_FILE}`);
+            process.exitCode = 1;
+        } else {
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.writeFileSync(file, expected);
+            console.log(`wrote  ${PLAN_FILE} (${plan.overrides.length} override(s), ${plan.patches.length} config patch(es))`);
+        }
+    } else if (plan.overrides.length + plan.patches.length > 0) {
+        console.log(`plan   ${plan.overrides.length} override(s), ${plan.patches.length} config patch(es), all current`);
+    }
+}
+
 const drift = findDrift(entries);
 
 if (drift.length === 0) {
     console.log('content/pack is already in sync.');
-    process.exit(0);
+    process.exit();
 }
 
 for (const { type, expected, actual } of drift) {
