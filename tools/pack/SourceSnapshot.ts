@@ -50,8 +50,10 @@ export class SourceSnapshot {
                 }
 
                 const key = makeKey(root, ext);
-                const current = this.latest.get(key) ?? 0;
                 const modified = (await fs.stat(target)).mtimeMs;
+                // read the running max only after the await: read before it, a stat that resolves
+                // late overwrites a newer time set meanwhile, and a fresh edit goes unseen
+                const current = this.latest.get(key) ?? 0;
                 if (modified > current) {
                     this.latest.set(key, modified);
                 }
