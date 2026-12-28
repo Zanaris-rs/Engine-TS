@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 
 import Environment from '#/util/Environment.js';
-import { PackFile } from '#tools/pack/PackFileBase.js';
+import IdPack from '#tools/pack/core/IdPack.js';
 import { PLUGIN_ID_BASE, PLUGIN_ID_CEILING, PLUGIN_PACK_TYPES, PluginPackType, isPluginPackType } from '#tools/plugins/PluginIds.js';
 
 /** One declared id from a plugin's `plugin.pack` fragment, before allocation. */
@@ -129,14 +129,9 @@ export function parseFragment(text: string, plugin: string, file: string): RawEn
     return entries;
 }
 
-/** Serialise exactly the way `PackFile.save()` does, so a sync is a byte-for-byte no-op. */
-export function serialize(pack: PackFile): string {
-    return (
-        Array.from(pack.pack.entries())
-            .sort((a, b) => a[0] - b[0])
-            .map(([id, name]) => `${id}=${name}`)
-            .join('\n') + '\n'
-    );
+/** Serialise exactly the way the packer's `IdPack.save()` does, so a sync is a byte-for-byte no-op. */
+export function serialize(pack: IdPack): string {
+    return pack.serialize();
 }
 
 /**
@@ -146,14 +141,18 @@ export function serialize(pack: PackFile): string {
  * the sync cleanly removes its lines. Ids below the base are never touched, so this can't damage
  * upstream data.
  */
-export function buildPack(type: PluginPackType, entries: PluginEntry[]): PackFile {
-    // no validator: a plain load of content/pack/<type>.pack, skipping the content crawl
-    const pack = new PackFile(type);
+export function buildPack(type: PluginPackType, entries: PluginEntry[]): IdPack {
+    // a plain load of content/pack/<type>.pack
+    const pack = new IdPack(type, path.resolve(`${Environment.build.srcDir}/pack`)).load();
     const base = PLUGIN_ID_BASE[type];
 
-    for (const id of Array.from(pack.pack.keys())) {
+    for (const [id, name] of Array.from(pack.byId.entries())) {
         if (id >= base) {
-            pack.delete(id);
+            pack.byId.delete(id);
+            // a name upstream also uses below the base keeps its upstream binding
+            if (pack.byName.get(name) === id) {
+                pack.byName.delete(name);
+            }
         }
     }
 
@@ -161,7 +160,6 @@ export function buildPack(type: PluginPackType, entries: PluginEntry[]): PackFil
         pack.register(entry.id, entry.name);
     }
 
-    pack.refreshNames();
     return pack;
 }
 

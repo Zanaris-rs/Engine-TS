@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 
 import Environment from '#/util/Environment.js';
-import { PackFile } from '#tools/pack/PackFileBase.js';
+import IdPack from '#tools/pack/core/IdPack.js';
 import { PLUGIN_ID_BASE, PLUGIN_ID_CEILING, PLUGIN_PACK_TYPES } from '#tools/plugins/PluginIds.js';
 import { readOb2 } from '#tools/plugins/Ob2.js';
 import { pluginStates } from '#tools/plugins/GenerateContent.js';
@@ -98,10 +98,10 @@ for (const entry of entries) {
     seenName.set(entry.name, entry);
 }
 
-// 4: a declared name must not already exist upstream - PackFile.register silently rebinds a
+// 4: a declared name must not already exist upstream - IdPack.register silently rebinds a
 // duplicate name to the new id, which would quietly repoint upstream content at plugin data
 for (const type of PLUGIN_PACK_TYPES) {
-    const upstream = new PackFile(type);
+    const upstream = new IdPack(type, path.resolve(`${Environment.build.srcDir}/pack`)).load();
     const base = PLUGIN_ID_BASE[type];
 
     for (const entry of entries.filter(e => e.type === type)) {
