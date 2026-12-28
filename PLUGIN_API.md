@@ -234,6 +234,137 @@ Each hook call is wrapped. A plugin that throws is logged and the world carries 
 errors the plugin is switched off for the rest of the run, so one bug cannot fill the log every
 tick.
 
+## The world (proposed for 1.1)
+
+**Status: design only. Nothing in this section is implemented yet.** It is all additive, so it
+ships as API 1.1, and 1.0 plugins are unaffected.
+
+A plugin can change the world in three ways. Pick the lightest that does the job:
+
+| change | use | when it applies | merge cost |
+| --- | --- | --- | --- |
+| a few objects or npcs, no terrain | **loc spawns** | at run time, once the world is up | none |
+| terrain, removals, anything that should show on the minimap | **map patches** | at build time | one seam, plus a re-check of the tiles the patch touches |
+| a large new area | **new map squares** | at build time | none |
+
+A fix to Lost City's own map belongs upstream, not in a plugin.
+
+### Map files, for reference
+
+Each map square is `content/maps/m{X}_{Z}.jm2`: 64×64 tiles on four levels, in plain text. A tile's
+world position is `X*64 + localX`, `Z*64 + localZ`. Underground areas sit 100 squares north of the
+surface above them. The file has three sections:
+
+```
+==== MAP ====
+0 12 34: h1 u75 o12          level x z: height, underlay, overlay, shape
+==== LOC ====
+0 12 34: 1278 10 0           level x z: loc id, shape, angle
+==== NPC ====
+0 14 30: 149                 level x z: npc id
+```
+
+`content/pack/map.pack` gives every square two file ids, `m{X}_{Z}` (terrain) and `l{X}_{Z}`
+(locs), which the client downloads separately. At revision 289 upstream's world lies within
+x 29–56, z 20–161, using map ids 0–1109.
+
+### Loc spawns
+
+`spawns` accepts locs as well as npcs:
+
+```json
+"spawns": [
+    { "npc": "forge_master", "coord": "0_50_50_14_30" },
+    { "loc": "smithy_forge", "coord": "0_50_50_12_34", "shape": 10, "angle": 1 }
+]
+```
+
+`shape` defaults to 10, a centrepiece; `angle` defaults to 0. `content_spawns` adds each loc once
+the world is up, with its collision, and it lasts as long as the world does. Verification fails if
+the loc would overlap a blocking upstream loc or block a tile that upstream left walkable. That
+stops a forge sealing a doorway.
+
+A loc added at run time is sent to each player who loads its area, and the client does not draw it
+on the minimap or blend its lighting with the ground. Both are fine for tens or hundreds of locs.
+Past that, or for anything that needs a minimap icon, use a map patch or a new square.
+
+### New map squares
+
+A plugin may ship whole squares that upstream does not have:
+
+```
+content/scripts/plugins/<name>/maps/m100_100.jm2
+```
+
+- **Ids.** `map` joins the plugin id types, with its base at **4000**. The installer pins a square's
+  `m` and `l` ids in `plugin-ids.lock.json` like any other plugin id, so a square upstream adds
+  later can never take them.
+- **Placement.** A plugin square must lie outside upstream's map, and should lie well clear of it:
+  later revisions added land just past today's edge. Squares from x 100 on are the recommended
+  area. Verification fails if a plugin square already exists upstream, and the sync refuses when
+  upstream grows into the plugin range, as it does for other plugin ids.
+- **Free or members.** A plugin square is members-only unless the manifest lists it under
+  `"free": ["m100_100"]`. The build adds those to the free-world list, so `maps/free2play.csv`
+  stays untouched.
+- **Getting there.** A plugin square is not joined to the mainland, so players arrive by teleport,
+  ship, ladder or portal, which is a script in the plugin. Past the last square the client draws
+  black, so build water or cliffs around the edge.
+
+A plugin square is a full citizen of the map: it shows on the minimap, has blended lighting, and
+costs nothing at run time however many locs it holds.
+
+### Map patches
+
+A plugin changes an existing square with a patch file beside its other assets:
+
+```
+content/scripts/plugins/<name>/maps/m50_50.patch
+```
+
+Every line records the value it expects to find as well as the value it writes:
+
+```
+# base: upstream/289
+MAP  0 12 34: h1 u75          -> h1 u75 o12       # repave a tile
+LOC- 0 20 20: 1278 10 0                           # remove a tree
+LOC+ 0 12 34: smithy_forge 10 1                   # add a loc, by name
+NPC- 0 28 15: 149
+NPC+ 0 14 30: forge_master
+OBJ+ 0 13 33: bronze_bar 1                        # a ground item
+```
+
+- **Names, not numbers.** `LOC+`, `NPC+` and `OBJ+` take config names, so a patch can place the
+  plugin's own assets, and the plugin id system resolves them. `LOC-` and `NPC-` give the exact
+  line being removed.
+- **Applied at build time.** The packer reads each square, applies every enabled plugin's patch
+  for it, then compiles as usual. Upstream's `.jm2` files never change in git, so a revision bump
+  merges them cleanly. A disabled plugin's patches are skipped.
+- **Stale patches stop the build.** If a tile no longer holds the value a line expects, because
+  upstream changed it, the build fails with the square, the tile, and what is there now. Nothing
+  is overwritten silently. The fix is to re-check that one tile and update the line.
+- **Plugins combine tile by tile.** Two plugins may patch the same square. Two plugins changing
+  the same tile, or one removing a loc the other's patch expects, fail verification by naming both
+  plugins.
+
+**Making a patch.** Nobody needs to write one by hand. Copy the square, edit it in any `.jm2`
+editor, then run `npx tsx tools/plugins/MapPatch.ts diff <original> <edited> > m50_50.patch`.
+`MapPatch.ts apply` and `MapPatch.ts check` run the same code the build does, for one square.
+
+**The seam.** Map patches cost one new seam, in the packer's map reader
+(`tools/pack/map/Maps.ts`), which takes API 1.1 to eight seams. New squares and loc spawns add
+none: the squares are new files, and the spawns run from `content_spawns`.
+
+### Verification added in 1.1
+
+`VerifyPluginPacks.ts` gains these checks:
+
+1. Every loc spawn's tile is free, and the loc does not block a walkable upstream path.
+2. Every plugin square lies outside upstream's map, inside the plugin map range, and is pinned in
+   the lock file.
+3. Every patch line's expected value matches upstream at the revision being built.
+4. No two enabled plugins change the same tile, or depend on a line another removes.
+5. Every name a spawn or patch uses resolves to a config.
+
 ## Seams
 
 A seam is a line in an upstream file that calls into the plugin layer. Every one is marked
