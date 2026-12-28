@@ -37,6 +37,12 @@ const SEAM_MANIFEST: { file: string; markers: number; hint: string }[] = [
         hint: '`~plugin_logout;` at the end of [logout,_]'
     },
     {
+        // every death script gosubs npc_death, so one call here reaches all of them
+        file: '../content/scripts/skill_combat/scripts/npc/npc_death.rs2',
+        markers: 1,
+        hint: '`~plugin_npc_death;` as the last line of [proc,npc_death], after npc_del'
+    },
+    {
         // upstream's own CI builds against the upstream engine with the CRC gate on, which no
         // longer matches once plugins add configs - by design
         file: '../content/.github/workflows/content.yml',

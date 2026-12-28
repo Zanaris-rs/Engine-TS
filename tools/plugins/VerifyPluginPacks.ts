@@ -7,7 +7,7 @@ import { PLUGIN_ID_BASE, PLUGIN_ID_CEILING, PLUGIN_PACK_TYPES } from '#tools/plu
 import { readOb2 } from '#tools/plugins/Ob2.js';
 import { pluginStates } from '#tools/plugins/GenerateContent.js';
 import { validateManifests } from '#tools/plugins/Manifest.js';
-import { PluginEntry, findDrift, headroom, listPlugins, modelsRoot, readFragments, readLock, resolve, upstreamRef } from '#tools/plugins/PluginPacks.js';
+import { PluginEntry, findDrift, headroom, listPlugins, modelsRoot, packPath, readFragments, readLock, resolve, upstreamRef } from '#tools/plugins/PluginPacks.js';
 
 let failed = false;
 let warnings = 0;
@@ -62,6 +62,25 @@ for (const [name, manifest] of manifests) {
             fail(`${name}: declared asset "${asset.as}" is missing`, `import it with: npx tsx tools/plugins/import/FromLostCityRev.ts --plugin ${name} --from-manifest`);
         }
     }
+}
+
+// declared spawns name an npc that exists, here or upstream
+const npcNames = new Set(
+    fs
+        .readFileSync(packPath('npc'), 'utf8')
+        .split('\n')
+        .map(line => line.split('=')[1]?.trim())
+        .filter(Boolean)
+);
+for (const [name, manifest] of manifests) {
+    for (const spawn of Array.isArray(manifest.spawns) ? manifest.spawns : []) {
+        if (typeof spawn?.npc === 'string' && !npcNames.has(spawn.npc)) {
+            fail(`${name}: spawns "${spawn.npc}", which is not an npc`, 'declare it in plugin.pack and give it a .npc config, or use an existing npc name');
+        }
+    }
+}
+for (const problem of [...pluginStates().values()].flatMap(s => s.problems)) {
+    console.warn(`WARN  ${problem}`);
 }
 
 // 1 + 2: every declared id sits inside its type's reserved window

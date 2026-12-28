@@ -3,6 +3,9 @@
 Opt-in features for this fork, kept isolated so that syncing with `upstream/LostCityRS/Engine-TS`
 stays trivial.
 
+**The plugin API contract (versions, manifest, hooks, `ctx`, settings, spawns) is in
+[PLUGIN_API.md](PLUGIN_API.md).** This file covers how the fork stays mergeable.
+
 ## The rule
 
 All plugin logic lives in **new files** under `src/plugins/`. New files never conflict on a rebase.
@@ -15,14 +18,22 @@ like stock upstream.
 
 ## Configuration
 
-Precedence: environment variable → `data/config/plugins.json` (gitignored) → default.
+Precedence: environment variable → `settings.<plugin>.<key>` in `data/config/plugins.json`
+(gitignored) → the older flat key → default.
 
-| Env | JSON key | Default | Effect |
-| --- | --- | --- | --- |
-| `PLUGIN_IDLE_TIMEOUT` | `idleTimeout` | `90` | Seconds of no client input before logout. `90` or less = stock behaviour. |
-| `PLUGIN_LOGIN_MOTD` | `loginMotd` | `''` | Message sent on login. Empty disables. |
-| `PLUGIN_ANNOUNCE_INTERVAL` | `announceInterval` | `0` | Seconds between world broadcasts. `0` disables. |
-| `PLUGIN_ANNOUNCE_MESSAGE` | `announceMessage` | `''` | Message used by the above. Empty disables. |
+```json
+{ "settings": { "idle_timeout": { "seconds": 300 } } }
+```
+
+| Env | `settings` key | Old flat key | Default | Effect |
+| --- | --- | --- | --- | --- |
+| `PLUGIN_IDLE_TIMEOUT` | `idle_timeout.seconds` | `idleTimeout` | `90` | Seconds of no client input before logout. `90` or less = stock behaviour. |
+| `PLUGIN_LOGIN_MOTD` | `login_motd.message` | `loginMotd` | `''` | Message sent on login. Empty disables. |
+| `PLUGIN_ANNOUNCE_INTERVAL` | `world_announce.interval_seconds` | `announceInterval` | `0` | Seconds between world broadcasts. `0` disables. |
+| `PLUGIN_ANNOUNCE_MESSAGE` | `world_announce.message` | `announceMessage` | `''` | Message used by the above. Empty disables. |
+
+The flat keys still work, so existing `plugins.json` files need no change. A value that fails its
+setting's type or bounds is logged and the default is used.
 
 `start.js` spawns the engine with inherited environment, so `PLUGIN_IDLE_TIMEOUT=300 ./start.sh`
 works from the repository root.
@@ -78,12 +89,14 @@ First line inside the `try` in `cycle()`:
 - **`login_motd`** — trivial; exists to exercise the player-lifecycle seam.
 - **`world_announce`** — trivial; exists to exercise the world-cycle seam, in the busiest upstream
   file, as a stress test of the discipline.
+- **`content_spawns`** — places the npcs content plugins declare under `spawns` in `plugin.json`,
+  once the world is up. Needs no seam of its own, and uses only the public API.
 
 ## Updating from upstream
 
 ```sh
 git fetch upstream
-git rebase upstream/289          # only the seam commit can conflict, and it is 6 lines
+git rebase upstream/289          # only the seam commits can conflict
 npx tsx tools/plugins/VerifySeams.ts
 npm run lint
 ```

@@ -40,6 +40,9 @@ if (!check) {
     for (const s of states.filter(s => !s.enabled)) {
         console.log(`  disabled: ${s.name}`);
     }
+    for (const problem of states.flatMap(s => s.problems)) {
+        console.warn(`  WARNING ${problem}`);
+    }
 }
 
 const drift = findDrift(entries);
