@@ -9,6 +9,7 @@ import { stripComments } from '#tools/pack/core/Text.js';
 import { UnitContext } from '#tools/pack/core/Unit.js';
 import { ConfigCodec, ConfigContext, ConfigLine, DbTableMeta, parseStepError } from '#tools/pack/config/Codec.js';
 import { CODECS } from '#tools/pack/config/codecs/index.js';
+import { changedPatchFiles, patchConfigText, readBuildPlan } from '#tools/plugins/BuildPlan.js'; // @plugin-hook
 
 export const CONFIG_ORDER = ['param', 'dbtable', 'dbrow', 'enum', 'inv', 'mesanim', 'struct', 'seq', 'loc', 'flo', 'spotanim', 'npc', 'obj', 'idk', 'varp', 'varbit', 'hunt', 'varn', 'vars'];
 const CLIENT_ORDER = ['seq', 'loc', 'flo', 'spotanim', 'npc', 'obj', 'idk', 'varp', 'varbit'];
@@ -519,7 +520,7 @@ function encodeFile(b: Build, state: ConfigState, codec: ConfigCodec, file: stri
 
     const unit = new UnitContext();
     const ctx = new Context(b, state, unit);
-    const configs = readConfigFile(`${b.src}/${file}`, b.readText(file), codec, ctx, state.constants);
+    const configs = readConfigFile(`${b.src}/${file}`, patchConfigText(b.src, file, b.readText(file)), codec, ctx, state.constants); // @plugin-hook: config patches (API 1.1)
 
     const entries: Entry[] = [];
     for (const [name, config] of configs) {
@@ -686,6 +687,9 @@ export async function packConfigs(b: Build): Promise<void> {
     loadConstants(b, state);
     buildCategoryDat(b);
 
+    // @plugin-hook: files whose config patches changed since the last build, before or after
+    const pluginPatchedFiles = changedPatchFiles(b.src, b.store.getText('fp/plugin-plan') ?? '');
+
     const scratchClient = Packet.alloc(5);
     const scratchServer = Packet.alloc(5);
     const jagEntries: Map<string, Uint8Array> = new Map();
@@ -701,6 +705,12 @@ export async function packConfigs(b: Build): Promise<void> {
             const dirty = new Set<string>();
             for (const file of files) {
                 if (all || b.isChanged(file) || !b.store.has(prefix + file)) {
+                    dirty.add(file);
+                }
+            }
+            for (const file of pluginPatchedFiles) {
+                // @plugin-hook: a changed patch re-reads its file
+                if (file.endsWith(`.${type}`)) {
                     dirty.add(file);
                 }
             }
@@ -776,6 +786,7 @@ export async function packConfigs(b: Build): Promise<void> {
         scratchClient.release();
         scratchServer.release();
     }
+    b.store.putText('fp/plugin-plan', readBuildPlan(b.src).text); // @plugin-hook
 
     if (jagDirty || !b.cache.has(0, 2)) {
         const entries: JagEntry[] = [];

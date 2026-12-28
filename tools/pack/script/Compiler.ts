@@ -23,6 +23,7 @@ import ScriptOpcodePointers from '#/engine/script/ScriptOpcodePointers.js';
 import { printWarning } from '#/util/Logger.js';
 import { Build } from '#tools/pack/core/Packer.js';
 import { stripComments } from '#tools/pack/core/Text.js';
+import { readBuildPlan, scriptOverrideRoot } from '#tools/plugins/BuildPlan.js'; // @plugin-hook
 
 const PACKS = ['npc', 'obj', 'inv', 'seq', 'idk', 'spotanim', 'loc', 'interface', 'varp', 'varbit', 'varn', 'vars', 'param', 'struct', 'enum', 'hunt', 'mesanim', 'synth', 'category', 'script', 'dbtable', 'dbrow', 'midi'];
 
@@ -251,8 +252,11 @@ function compile({ src, out, constants, packs }: CompileTask) {
         }
     }
 
+    // @plugin-hook: plugin script overrides compile a staged copy of the tree (API 1.1)
+    const pluginRoot = scriptOverrideRoot(src, out);
+
     return CompileServerScript({
-        sourcePaths: [`${src}/scripts`],
+        sourcePaths: [pluginRoot ?? `${src}/scripts`],
         writer: { jag: { output: `${out}/server` } },
         cache: `${out}/.build/script.cache`,
         symbols: {
@@ -323,6 +327,7 @@ export async function compileScripts(b: Build): Promise<void> {
         }
     }
     h.update(b.store.get('out/cfg/varbit')!);
+    h.update(readBuildPlan(b.src).text); // @plugin-hook: which scripts plugins override (API 1.1)
     const fingerprint = h.digest('base64url');
 
     if (b.store.getText('fp/script') === fingerprint && !b.outputMissing('server/script.dat') && !b.outputMissing('server/script.idx')) {
