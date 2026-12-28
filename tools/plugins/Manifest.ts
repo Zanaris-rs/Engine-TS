@@ -1,8 +1,13 @@
 import fs from 'fs';
 import path from 'path';
 
+import { PLUGIN_API_VERSION, compareVersions, isConstraint, satisfies } from '#/plugins/ApiVersion.js';
+import { parseCoordLiteral } from '#/plugins/Coord.js';
+import { type SettingsSchema, validateSchema } from '#/plugins/Settings.js';
 import Environment from '#/util/Environment.js';
 import { listPlugins, pluginsRoot } from '#tools/plugins/PluginPacks.js';
+
+export { compareVersions };
 
 /**
  * `plugin.json` - what a plugin says about itself.
@@ -34,9 +39,24 @@ export type Manifest = {
     authors?: string[];
     license?: string;
     repository?: string;
-    /** Other plugins that must be installed, as name -> minimum version. */
+    /** The plugin API range it was written against, e.g. "^1.0". See PLUGIN_API.md. */
+    api?: string;
+    /** "content" (RuneScript and configs - the default) or "engine" (trusted TypeScript). */
+    tier?: 'content' | 'engine';
+    /** Other plugins that must be installed, as name -> "^1.2", ">=1.2.0" or an exact version. */
     requires?: Record<string, string>;
+    /** What a server owner may tune. Compiled to `^<plugin>_<setting>` constants. */
+    settings?: SettingsSchema;
+    /** Npcs placed in the world without a map edit. */
+    spawns?: Spawn[];
     assets?: AssetSource[];
+};
+
+export type Spawn = {
+    /** An npc config name - the plugin's own or any existing one. */
+    npc: string;
+    /** RuneScript coord literal, `level_mx_mz_lx_lz`. */
+    coord: string;
 };
 
 export type ManifestProblem = { plugin: string; message: string; hint?: string };
@@ -56,30 +76,6 @@ export function readManifest(plugin: string): Manifest | null {
     }
 
     return JSON.parse(fs.readFileSync(file, 'utf8')) as Manifest;
-}
-
-/** Compare `1.2.3` strings. Returns <0, 0 or >0. */
-export function compareVersions(a: string, b: string): number {
-    const pa = a.split('.').map(Number);
-    const pb = b.split('.').map(Number);
-
-    for (let i = 0; i < 3; i++) {
-        if ((pa[i] ?? 0) !== (pb[i] ?? 0)) {
-            return (pa[i] ?? 0) - (pb[i] ?? 0);
-        }
-    }
-
-    return 0;
-}
-
-function satisfies(version: string, constraint: string): boolean {
-    const trimmed = constraint.trim();
-
-    if (trimmed.startsWith('>=')) {
-        return compareVersions(version, trimmed.slice(2).trim()) >= 0;
-    }
-
-    return compareVersions(version, trimmed) === 0;
 }
 
 /**
@@ -129,6 +125,46 @@ export function validateManifests(enabled: (plugin: string) => boolean): { manif
                 message: `targets revision ${manifest.revision}, but this server is ${Environment.engine.revision}`,
                 hint: 'ids are per-revision - npc and loc both move between 289 and 377, so this would half-work rather than fail'
             });
+        }
+
+        if (manifest.api === undefined) {
+            problems.push({ plugin, message: 'plugin.json is missing "api"', hint: `add "api": "^1.0" - the plugin API range it was written against (this server provides ${PLUGIN_API_VERSION})` });
+        } else if (!isConstraint(manifest.api)) {
+            problems.push({ plugin, message: `api "${manifest.api}" is not a version range`, hint: 'use "^1.0", ">=1.0.0" or an exact version' });
+        } else if (!satisfies(PLUGIN_API_VERSION, manifest.api)) {
+            problems.push({ plugin, message: `written for plugin API ${manifest.api}, but this server provides ${PLUGIN_API_VERSION}`, hint: 'a hook it relies on may not exist or may behave differently here' });
+        }
+
+        if (manifest.tier !== undefined && manifest.tier !== 'content' && manifest.tier !== 'engine') {
+            problems.push({ plugin, message: `tier "${String(manifest.tier)}" is not "content" or "engine"` });
+        }
+
+        for (const p of validateSchema(manifest.settings)) {
+            problems.push({ plugin, message: p });
+        }
+
+        for (const [name, spec] of Object.entries(manifest.settings ?? {})) {
+            if (spec?.type === 'string') {
+                problems.push({ plugin, message: `setting "${name}" is a string, but content settings become RuneScript int constants`, hint: 'use int or boolean' });
+            }
+        }
+
+        for (const [dep, constraint] of Object.entries(manifest.requires ?? {})) {
+            if (!isConstraint(constraint)) {
+                problems.push({ plugin, message: `requires ${dep} "${constraint}", which is not a version range` });
+            }
+        }
+
+        if (manifest.spawns !== undefined && !Array.isArray(manifest.spawns)) {
+            problems.push({ plugin, message: '"spawns" must be a list of { npc, coord }' });
+        }
+        for (const spawn of Array.isArray(manifest.spawns) ? manifest.spawns : []) {
+            if (typeof spawn?.npc !== 'string' || spawn.npc.length === 0) {
+                problems.push({ plugin, message: `a spawn has no npc name: ${JSON.stringify(spawn)}` });
+            }
+            if (typeof spawn?.coord !== 'string' || parseCoordLiteral(spawn.coord) === null) {
+                problems.push({ plugin, message: `spawn coord ${JSON.stringify(spawn?.coord)} is not level_mx_mz_lx_lz`, hint: 'copy it from ::~pos, e.g. "0_51_60_30_42"' });
+            }
         }
 
         if (manifest.name !== undefined) {
