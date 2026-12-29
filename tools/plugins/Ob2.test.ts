@@ -4,7 +4,7 @@ import path from 'path';
 import { describe, it } from 'node:test';
 
 import Environment from '#/util/Environment.js';
-import { readOb2 } from '#tools/plugins/Ob2.js';
+import { decodeOb2, readOb2, relabelOb2 } from '#tools/plugins/Ob2.js';
 
 /**
  * The reader hand-parses a binary format from its 18-byte trailer, and an earlier attempt at the
@@ -79,5 +79,57 @@ describe('ob2 reader', () => {
         const truncated = good.subarray(0, good.length - 4);
         assert.strictEqual(readOb2(truncated).wellFormed, false);
         assert.strictEqual(readOb2(Buffer.alloc(4)).wellFormed, false);
+    });
+
+    it('decodes every model to the end of each stream, with every face inside its vertices', () => {
+        const models = everyModel();
+        if (models.length === 0) {
+            return;
+        }
+
+        const broken: string[] = [];
+        for (const file of models) {
+            try {
+                decodeOb2(fs.readFileSync(file));
+            } catch (err) {
+                broken.push(`${path.basename(file)}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+        }
+
+        assert.deepStrictEqual(broken, [], `${broken.length} of ${models.length} models did not decode`);
+    });
+
+    it('relabels only the label bytes', () => {
+        const worn = path.resolve(`${Environment.build.srcDir}/models/human/weapons/human_weapons_scimitar.ob2`);
+        if (!fs.existsSync(worn)) {
+            return;
+        }
+
+        const data = fs.readFileSync(worn);
+        const before = decodeOb2(data);
+        const shift = (labels: Uint8Array | null) => new Map([...new Set(labels ?? [])].map(l => [l, (l + 1) & 0xff]));
+        const after = relabelOb2(data, shift(before.vertexLabels), shift(before.faceLabels));
+
+        const decoded = decodeOb2(after);
+        assert.deepStrictEqual([...decoded.x], [...before.x]);
+        assert.deepStrictEqual([...decoded.faceC], [...before.faceC]);
+        assert.deepStrictEqual(
+            [...decoded.vertexLabels!],
+            [...before.vertexLabels!].map(l => (l + 1) & 0xff)
+        );
+
+        // everything outside the two label streams is byte-for-byte what it was
+        const labelBytes = new Set<number>();
+        for (const name of ['vertexLabels', 'faceLabels']) {
+            const s = before.streams[name];
+            for (let i = s ? s.offset : 0; s && i < s.offset + s.length; i++) labelBytes.add(i);
+        }
+        for (let i = 0; i < data.length; i++) {
+            if (!labelBytes.has(i)) {
+                assert.strictEqual(after[i], data[i], `byte ${i} changed`);
+            }
+        }
+
+        assert.throws(() => relabelOb2(data, new Map(), new Map()), /no mapping for vertex label/);
     });
 });

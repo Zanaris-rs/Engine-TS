@@ -1,7 +1,7 @@
-# Plugin API 1.1
+# Plugin API 1.2
 
 The contract between this server and the plugins that run on it. A plugin written against
-`"api": "^1.1"` keeps working on any server whose `PLUGIN_API_VERSION` is 1.x. The version lives in
+`"api": "^1.2"` keeps working on any server whose `PLUGIN_API_VERSION` is 1.x. The version lives in
 `src/plugins/ApiVersion.ts`.
 
 The API has three layers:
@@ -16,6 +16,9 @@ Most plugins need only the first two. A boss is configs, scripts and a manifest,
 server with this tooling. `content/scripts/plugins/kharzul` is a complete example of new content;
 `content/scripts/plugins/timber` is one of changing upstream's, through a script override, a
 config patch and two loc spawns.
+
+**What changed in 1.2:** an asset can declare its `rig`, and the importer relabels a rigged model
+from another revision onto this one's animation groups. See [Imported models and rigs](#imported-models-and-rigs).
 
 **What changed in 1.1:** loc spawns, `ctx.spawnLoc`, script overrides and config patches. All are
 additions, so a 1.0 plugin runs unchanged.
@@ -68,7 +71,7 @@ in CI and before every build.
 | `settings` | no | Operator-tunable values. See below. |
 | `spawns` | no | Npcs and locs to place in the world. See below. |
 | `overrides` | no | Upstream scripts this plugin replaces, each with the hash of upstream's version. See [Script overrides](#script-overrides). Since 1.1. |
-| `assets` | no | Models imported from the installer's own content checkout. See `content/PLUGINS.md`. |
+| `assets` | no | Models imported from the installer's own content checkout: `from` (a branch), `model` (its path there), `as` (the name here) and, since 1.2, `rig` (`human` or `chathead`) for a rigged model. See [Imported models and rigs](#imported-models-and-rigs). |
 
 ### Settings
 
@@ -468,10 +471,35 @@ none: the squares are new files, and the spawns run from `content_spawns`.
 4. No two enabled plugins change the same tile, or depend on a line another removes.
 5. Every name a spawn or patch uses resolves to a config.
 
+## Imported models and rigs
+
+An asset copies a model out of another Lost City revision's content, which the installer already
+has. The `.ob2` format did not change between revisions, so an unrigged model (an inventory icon,
+scenery) is a plain copy. A rigged one is not: its vertex and face labels name animation groups,
+and Jagex renumbered those groups between revisions.
+
+Since 1.2 an asset declares the skeleton family it belongs to, and the importer rewrites only its
+label bytes onto this revision's numbering:
+
+```json
+{ "from": "377-wip", "model": "models/obj/obj_snakeskin_body_manwear.ob2", "as": "plugin_bogscale_body_manwear", "rig": "human" }
+```
+
+| `rig` | for |
+| --- | --- |
+| `human` | anything on the player's body: worn items, held weapons |
+| `chathead` | `manhead` / `womanhead` dialogue heads |
+
+The label map is derived at import time from the two revisions' own models
+(`tools/plugins/import/RigMap.ts`), so it needs no table kept by hand and works for any pair of
+branches the installer has. The import fails rather than guessing if the model carries a label the
+map has never seen. An npc's own skeleton is not a family: an imported npc model still needs its
+labels assigned by hand. `content/PLUGINS.md` has the measurements and the walkthrough.
+
 ## Seams
 
 A seam is a line in an upstream file that calls into the plugin layer. Every one is marked
-`// @plugin-hook` and listed in `tools/plugins/VerifySeams.ts`, which CI runs. API 1.1 has nine
+`// @plugin-hook` and listed in `tools/plugins/VerifySeams.ts`, which CI runs. API 1.2 has nine
 seams: three in the engine (`onIdleTimer`, `onLogin`, `onCycle`), two in the packer (script
 overrides in `Compiler.ts`, config patches in `Configs.ts`), and four in content (the `login`,
 `logout` and `npc_death` dispatchers, plus the plugin check in the content workflow).

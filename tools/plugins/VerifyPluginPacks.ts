@@ -4,7 +4,8 @@ import path from 'path';
 import Environment from '#/util/Environment.js';
 import IdPack from '#tools/pack/core/IdPack.js';
 import { PLUGIN_ID_BASE, PLUGIN_ID_CEILING, PLUGIN_PACK_TYPES } from '#tools/plugins/PluginIds.js';
-import { readOb2 } from '#tools/plugins/Ob2.js';
+import { decodeOb2, readOb2 } from '#tools/plugins/Ob2.js';
+import { Rig, rigLabels } from '#tools/plugins/import/RigMap.js';
 import { upstreamLocAt } from '#tools/plugins/UpstreamMap.js';
 import { makeBuildPlan, PLAN_FILE, serializePlan } from '#tools/plugins/BuildPlan.js';
 import { parseCoordLiteral } from '#/plugins/Coord.js';
@@ -174,6 +175,17 @@ if (drift.length > 0) {
 
 // 6: every declared model has a file, and every plugin model file is declared
 const declaredModels = new Map<string, PluginEntry>();
+const declaredRig = (entry: PluginEntry): Rig | undefined => manifests.get(entry.plugin)?.assets?.find(a => a.as === entry.name)?.rig as Rig | undefined;
+const rigLabelCache = new Map<Rig, ReturnType<typeof rigLabels>>();
+const rigLabelsFor = (rig: Rig) => {
+    let labels = rigLabelCache.get(rig);
+    if (!labels) {
+        labels = rigLabels(rig);
+        rigLabelCache.set(rig, labels);
+    }
+    return labels;
+};
+let relabelledModels = 0;
 for (const entry of entries.filter(e => e.type === 'model')) {
     declaredModels.set(entry.name, entry);
 
@@ -187,6 +199,17 @@ for (const entry of entries.filter(e => e.type === 'model')) {
 
     if (!model.wellFormed) {
         fail(`model "${entry.name}.ob2" does not parse as an .ob2`, `body is ${model.actualLength} bytes, header describes ${model.expectedLength}`);
+    } else if (model.rigged && declaredRig(entry) !== undefined) {
+        // translated on import: every label must be one this revision's own rig uses
+        const rig = declaredRig(entry)!;
+        const known = rigLabelsFor(rig);
+        const m = decodeOb2(fs.readFileSync(file));
+        const strays = [...new Set([...(m.vertexLabels ?? [])].filter(l => !known.vertex.has(l)).concat([...(m.faceLabels ?? [])].filter(l => !known.face.has(l))))];
+        if (strays.length > 0) {
+            warn(`model "${entry.name}.ob2" declares rig "${rig}" but uses label(s) ${strays.join(', ')} that no ${rig} model here uses`, `re-import it: npx tsx tools/plugins/import/FromLostCityRev.ts --plugin ${entry.plugin} --from-manifest`);
+        } else {
+            relabelledModels++;
+        }
     } else if (model.rigged) {
         // rig labels are re-assigned per model between revisions, so an imported rigged model
         // animates into mangled limbs unless it has been re-labelled for this revision
@@ -214,6 +237,9 @@ if (fs.existsSync(modelsRoot())) {
 }
 if (!failed) {
     ok(`${declaredModels.size} model file(s) match their declarations`);
+}
+if (relabelledModels > 0) {
+    ok(`${relabelledModels} imported model(s) carry only this revision's rig labels`);
 }
 
 // 6b: upstream must still sit below every plugin base. Sync rebuilds a pack by deleting

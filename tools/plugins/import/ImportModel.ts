@@ -3,7 +3,8 @@ import fs from 'fs';
 import path from 'path';
 
 import Environment from '#/util/Environment.js';
-import { readOb2 } from '#tools/plugins/Ob2.js';
+import { decodeOb2, readOb2, relabelOb2 } from '#tools/plugins/Ob2.js';
+import { Rig, deriveRigMap } from '#tools/plugins/import/RigMap.js';
 import { modelsRoot, pluginsRoot, readFragments } from '#tools/plugins/PluginPacks.js';
 
 export type ImportResult = {
@@ -13,6 +14,8 @@ export type ImportResult = {
     rigged: boolean;
     wellFormed: boolean;
     declared: boolean;
+    /** set when the model's labels were translated into this revision's rig */
+    relabelled?: { rig: Rig; vertexLabels: number[]; faceLabels: number[]; doubtful: string[] };
 };
 
 /**
@@ -23,8 +26,11 @@ export type ImportResult = {
  * copy with no conversion. What it is *not* safe for is rigged models: labels belong to the
  * revision they came from, so a full humanoid will deform. The caller is told, rather than this
  * refusing, because a model bound to few groups (a held weapon) usually looks fine.
+ *
+ * Pass `rig` and the labels are translated instead, through a map learned from the models both
+ * revisions share (see RigMap.ts). A label the map has never seen stops the import.
  */
-export function importModel(plugin: string, branch: string, model: string, asName?: string): ImportResult {
+export function importModel(plugin: string, branch: string, model: string, asName?: string, rig?: Rig): ImportResult {
     const contentDir = path.resolve(Environment.build.srcDir);
     const requested = asName ?? path.basename(model, '.ob2');
     // plugin assets are prefixed so they can never collide with an upstream rename
@@ -35,6 +41,34 @@ export function importModel(plugin: string, branch: string, model: string, asNam
         blob = execFileSync('git', ['show', `${branch}:${model}`], { cwd: contentDir, maxBuffer: 64 * 1024 * 1024 });
     } catch {
         throw new Error(`could not read ${branch}:${model} from ${contentDir} - check the branch exists locally (git branch -a) and the path is right`);
+    }
+
+    let relabelled: ImportResult['relabelled'];
+    if (rig) {
+        const map = deriveRigMap(branch, rig);
+        const before = decodeOb2(blob);
+        if (!before.vertexLabels && !before.faceLabels) {
+            throw new Error(`${model} has no rig labels, so "rig": "${rig}" has nothing to translate - drop it`);
+        }
+        try {
+            blob = relabelOb2(blob, map.vertex.map, map.face.map);
+        } catch (err) {
+            throw new Error(`${model} cannot be moved onto this revision's ${rig} rig: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+        }
+        const used = (labels: Uint8Array | null) => [...new Set(labels ?? [])].sort((a, b) => a - b);
+        const doubtful: string[] = [];
+        for (const [kind, labels, side] of [
+            ['vertex', used(before.vertexLabels), map.vertex],
+            ['face', used(before.faceLabels), map.face]
+        ] as const) {
+            for (const label of labels) {
+                const agreement = side.agreement.get(label) ?? 0;
+                if (agreement < 0.75) {
+                    doubtful.push(`${kind} ${label}->${side.map.get(label)} (${Math.round(agreement * 100)}% of ${side.votes.get(label)} votes)`);
+                }
+            }
+        }
+        relabelled = { rig, vertexLabels: used(before.vertexLabels), faceLabels: used(before.faceLabels), doubtful };
     }
 
     const modelDir = path.join(modelsRoot(), plugin);
@@ -57,7 +91,7 @@ export function importModel(plugin: string, branch: string, model: string, asNam
 
     const info = readOb2(blob);
 
-    return { name, file, bytes: blob.length, rigged: info.rigged, wellFormed: info.wellFormed, declared: !declared };
+    return { name, file, bytes: blob.length, rigged: info.rigged, wellFormed: info.wellFormed, declared: !declared, relabelled };
 }
 
 export function reportImport(result: ImportResult): void {
@@ -65,7 +99,13 @@ export function reportImport(result: ImportResult): void {
 
     if (!result.wellFormed) {
         console.error('    WARNING: does not parse as an .ob2');
+    } else if (result.relabelled) {
+        const r = result.relabelled;
+        console.log(`    relabelled onto the ${r.rig} rig: vertex labels ${r.vertexLabels.join(',') || '-'}, face labels ${r.faceLabels.join(',') || '-'}`);
+        for (const d of r.doubtful) {
+            console.warn(`    note: weakly supported mapping ${d} - check it animates properly in game`);
+        }
     } else if (result.rigged) {
-        console.warn('    note: rigged, so its labels belong to the revision it came from - a full humanoid will deform, a held weapon usually looks fine');
+        console.warn('    note: rigged, so its labels belong to the revision it came from - a full humanoid will deform, a held weapon usually looks fine. Declare "rig" on the asset to translate them');
     }
 }

@@ -28,6 +28,12 @@ export type AssetSource = {
     model: string;
     /** The name it is registered under here. */
     as: string;
+    /**
+     * For a worn model or a chathead: translate its animation labels into this revision's rig
+     * ("human" or "chathead") as it is imported. Without it a rigged import keeps the labels of
+     * the revision it came from and deforms when animated. Since API 1.2.
+     */
+    rig?: string;
 };
 
 export type Manifest = {
@@ -192,6 +198,12 @@ export function validateManifests(enabled: (plugin: string) => boolean): { manif
             }
             if (typeof spawn?.coord !== 'string' || parseCoordLiteral(spawn.coord) === null) {
                 problems.push({ plugin, message: `spawn coord ${JSON.stringify(spawn?.coord)} is not level_mx_mz_lx_lz`, hint: 'copy it from ::~pos, e.g. "0_51_60_30_42"' });
+            }
+        }
+
+        for (const asset of Array.isArray(manifest.assets) ? manifest.assets : []) {
+            if (asset?.rig !== undefined && asset.rig !== 'human' && asset.rig !== 'chathead') {
+                problems.push({ plugin, message: `asset ${asset.as}: rig "${String(asset.rig)}" is not "human" or "chathead"` });
             }
         }
 

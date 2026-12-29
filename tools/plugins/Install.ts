@@ -7,6 +7,7 @@ import Environment from '#/util/Environment.js';
 import { Manifest } from '#tools/plugins/Manifest.js';
 import { modelsRoot, pluginsRoot } from '#tools/plugins/PluginPacks.js';
 import { importModel, reportImport } from '#tools/plugins/import/ImportModel.js';
+import { isRig } from '#tools/plugins/import/RigMap.js';
 
 /**
  * Install plugins from a repository or a local directory.
@@ -105,7 +106,10 @@ for (const dir of candidates) {
 
     for (const asset of manifest.assets ?? []) {
         try {
-            reportImport(importModel(name, asset.from, asset.model, asset.as));
+            if (asset.rig !== undefined && !isRig(asset.rig)) {
+                throw new Error(`unknown rig "${asset.rig}"`);
+            }
+            reportImport(importModel(name, asset.from, asset.model, asset.as, asset.rig));
         } catch (err) {
             console.error(`  could not fetch ${asset.as}: ${err instanceof Error ? err.message : String(err)}`);
         }
