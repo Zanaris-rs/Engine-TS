@@ -262,3 +262,156 @@ export function relabelOb2(data: Buffer, vertexMap: ReadonlyMap<number, number>,
     }
     return out;
 }
+
+/**
+ * A model to write: plain arrays, one entry per vertex or face. Colours are the client's 16-bit
+ * HSL (6 bits hue, 3 saturation, 7 lightness), the same numbers a model file stores - not the
+ * 15-bit RGB that configs write for `recol`.
+ */
+export type Ob2Mesh = {
+    x: number[];
+    y: number[];
+    z: number[];
+    /** corners a, b, c; the client draws a face whose (b - a) x (c - a) points at the camera */
+    faces: [number, number, number][];
+    colours: number[];
+    /** one priority for every face, or one per face (0-255); default 0 */
+    priority?: number | number[];
+    /** per-face transparency, 0 opaque to 255 */
+    alphas?: number[];
+    /** per-face info: bit 0 flat-shaded, bit 1 textured (unsupported here) */
+    faceInfo?: number[];
+    /** VSKIN, the rig group of each vertex */
+    vertexLabels?: number[];
+    /** TSKIN, the rig group of each face */
+    faceLabels?: number[];
+};
+
+/** Write a mesh as an `.ob2`, in the stream order `decodeOb2` reads. Every face is written as a fresh triangle. */
+export function encodeOb2(mesh: Ob2Mesh): Buffer {
+    const vc = mesh.x.length;
+    const fc = mesh.faces.length;
+    if (mesh.y.length !== vc || mesh.z.length !== vc) {
+        throw new Error('x, y and z need one entry per vertex');
+    }
+    if (mesh.colours.length !== fc) {
+        throw new Error('colours need one entry per face');
+    }
+    if (vc > 0xffff || fc > 0xffff) {
+        throw new Error('an .ob2 holds at most 65535 vertices and faces');
+    }
+    const perFace = (name: string, a: number[] | undefined): void => {
+        if (a && a.length !== fc) throw new Error(`${name} needs one entry per face`);
+    };
+    perFace('alphas', mesh.alphas);
+    perFace('faceInfo', mesh.faceInfo);
+    perFace('faceLabels', mesh.faceLabels);
+    if (Array.isArray(mesh.priority)) perFace('priority', mesh.priority);
+    if (mesh.vertexLabels && mesh.vertexLabels.length !== vc) {
+        throw new Error('vertexLabels needs one entry per vertex');
+    }
+    if ((mesh.faceInfo ?? []).some(i => (i & 2) !== 0)) {
+        throw new Error('textured faces are not supported');
+    }
+
+    const smart = (out: number[], v: number): void => {
+        if (v >= -64 && v < 64) {
+            out.push(v + 64);
+        } else if (v >= -16384 && v < 16384) {
+            const s = v + 0xc000;
+            out.push(s >> 8, s & 0xff);
+        } else {
+            throw new Error(`${v} is outside what a model delta can hold (-16384..16383)`);
+        }
+    };
+
+    const flags: number[] = [];
+    const xs: number[] = [];
+    const ys: number[] = [];
+    const zs: number[] = [];
+    let px = 0;
+    let py = 0;
+    let pz = 0;
+    for (let v = 0; v < vc; v++) {
+        const dx = mesh.x[v] - px;
+        const dy = mesh.y[v] - py;
+        const dz = mesh.z[v] - pz;
+        flags.push((dx !== 0 ? 1 : 0) | (dy !== 0 ? 2 : 0) | (dz !== 0 ? 4 : 0));
+        if (dx !== 0) smart(xs, dx);
+        if (dy !== 0) smart(ys, dy);
+        if (dz !== 0) smart(zs, dz);
+        px = mesh.x[v];
+        py = mesh.y[v];
+        pz = mesh.z[v];
+    }
+
+    const types: number[] = [];
+    const idx: number[] = [];
+    let last = 0;
+    for (const [a, b, c] of mesh.faces) {
+        for (const corner of [a, b, c]) {
+            if (!Number.isInteger(corner) || corner < 0 || corner >= vc) throw new Error(`face corner ${corner} is not one of the ${vc} vertices`);
+        }
+        types.push(1);
+        smart(idx, a - last);
+        smart(idx, b - a);
+        smart(idx, c - b);
+        last = c;
+    }
+
+    const colours: number[] = [];
+    for (const c of mesh.colours) {
+        if (!Number.isInteger(c) || c < 0 || c > 0xffff) throw new Error(`colour ${c} is not a 16-bit value`);
+        colours.push(c >> 8, c & 0xff);
+    }
+
+    const byte = (name: string, a: number[]): number[] => {
+        for (const v of a) if (!Number.isInteger(v) || v < 0 || v > 255) throw new Error(`${name} value ${v} is not a byte`);
+        return a;
+    };
+    const perFacePriority = Array.isArray(mesh.priority);
+    const body = [
+        ...flags,
+        ...types,
+        ...(perFacePriority ? byte('priority', mesh.priority as number[]) : []),
+        ...(mesh.faceLabels ? byte('faceLabels', mesh.faceLabels) : []),
+        ...(mesh.faceInfo ? byte('faceInfo', mesh.faceInfo) : []),
+        ...(mesh.vertexLabels ? byte('vertexLabels', mesh.vertexLabels) : []),
+        ...(mesh.alphas ? byte('alphas', mesh.alphas) : []),
+        ...idx,
+        ...colours,
+        ...xs,
+        ...ys,
+        ...zs
+    ];
+    const global = perFacePriority ? 255 : ((mesh.priority as number | undefined) ?? 0);
+    if (!perFacePriority && (!Number.isInteger(global) || global < 0 || global > 254)) {
+        throw new Error(`a model-wide priority must be 0-254, not ${global}`);
+    }
+    const p2 = (v: number): number[] => [v >> 8, v & 0xff];
+    const trailer = [...p2(vc), ...p2(fc), 0, mesh.faceInfo ? 1 : 0, global, mesh.alphas ? 1 : 0, mesh.faceLabels ? 1 : 0, mesh.vertexLabels ? 1 : 0, ...p2(xs.length), ...p2(ys.length), ...p2(zs.length), ...p2(idx.length)];
+    return Buffer.from([...body, ...trailer]);
+}
+
+/** Read an `.ob2` back into a mesh, e.g. to reshape an existing model. Textured models are refused. */
+export function meshFromOb2(data: Buffer): Ob2Mesh {
+    const m = decodeOb2(data);
+    const t = data.subarray(data.length - 18);
+    if (t[4] !== 0) {
+        throw new Error('textured models are not supported');
+    }
+    const bytes = (name: string): number[] | undefined => (m.streams[name] ? Array.from(data.subarray(m.streams[name].offset, m.streams[name].offset + m.streams[name].length)) : undefined);
+    const cs = m.streams.faceColours.offset;
+    return {
+        x: Array.from(m.x),
+        y: Array.from(m.y),
+        z: Array.from(m.z),
+        faces: Array.from({ length: m.faceCount }, (_, f) => [m.faceA[f], m.faceB[f], m.faceC[f]] as [number, number, number]),
+        colours: Array.from({ length: m.faceCount }, (_, f) => data.readUInt16BE(cs + f * 2)),
+        priority: bytes('facePriorities') ?? t[6],
+        alphas: bytes('faceAlphas'),
+        faceInfo: bytes('faceInfo'),
+        vertexLabels: bytes('vertexLabels'),
+        faceLabels: bytes('faceLabels')
+    };
+}

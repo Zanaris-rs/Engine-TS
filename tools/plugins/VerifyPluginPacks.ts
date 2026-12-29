@@ -178,7 +178,10 @@ if (drift.length > 0) {
 
 // 6: every declared model has a file, and every plugin model file is declared
 const declaredModels = new Map<string, PluginEntry>();
-const declaredRig = (entry: PluginEntry): Rig | undefined => manifests.get(entry.plugin)?.assets?.find(a => a.as === entry.name)?.rig as Rig | undefined;
+const declaredRig = (entry: PluginEntry): Rig | undefined => {
+    const manifest = manifests.get(entry.plugin);
+    return (manifest?.assets?.find(a => a.as === entry.name)?.rig ?? manifest?.models?.find(m => m.model === entry.name)?.rig) as Rig | undefined;
+};
 const rigLabelCache = new Map<Rig, ReturnType<typeof rigLabels>>();
 const rigLabelsFor = (rig: Rig) => {
     let labels = rigLabelCache.get(rig);
@@ -209,7 +212,10 @@ for (const entry of entries.filter(e => e.type === 'model')) {
         const m = decodeOb2(fs.readFileSync(file));
         const strays = [...new Set([...(m.vertexLabels ?? [])].filter(l => !known.vertex.has(l)).concat([...(m.faceLabels ?? [])].filter(l => !known.face.has(l))))];
         if (strays.length > 0) {
-            warn(`model "${entry.name}.ob2" declares rig "${rig}" but uses label(s) ${strays.join(', ')} that no ${rig} model here uses`, `re-import it: npx tsx tools/plugins/import/FromLostCityRev.ts --plugin ${entry.plugin} --from-manifest`);
+            warn(
+                `model "${entry.name}.ob2" declares rig "${rig}" but uses label(s) ${strays.join(', ')} that no ${rig} model here uses`,
+                `re-import it (npx tsx tools/plugins/import/FromLostCityRev.ts --plugin ${entry.plugin} --from-manifest), or for a model you made, label it as that rig's 289 models are`
+            );
         } else {
             relabelledModels++;
         }
@@ -242,7 +248,7 @@ if (!failed) {
     ok(`${declaredModels.size} model file(s) match their declarations`);
 }
 if (relabelledModels > 0) {
-    ok(`${relabelledModels} imported model(s) carry only this revision's rig labels`);
+    ok(`${relabelledModels} rigged model(s), imported or made, carry only this revision's rig labels`);
 }
 
 // 6b: upstream must still sit below every plugin base. Sync rebuilds a pack by deleting

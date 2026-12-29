@@ -19,7 +19,8 @@ config patch and two loc spawns.
 
 **What changed in 1.3:** map editing. A plugin can ship whole map squares that upstream does not
 have, and change upstream's squares with a map patch. `MapPatch.ts` turns an edit made in any
-`.jm2` map editor into a patch. See [The world](#the-world).
+`.jm2` map editor into a patch. See [The world](#the-world). A plugin can also ship models its
+authors made, declared under `models`; see [Models you make](#models-you-make).
 
 **What changed in 1.2:** an asset can declare its `rig`, and the importer relabels a rigged model
 from another revision onto this one's animation groups. See [Imported models and rigs](#imported-models-and-rigs).
@@ -76,6 +77,7 @@ in CI and before every build.
 | `spawns` | no | Npcs and locs to place in the world. See below. |
 | `overrides` | no | Upstream scripts this plugin replaces, each with the hash of upstream's version. See [Script overrides](#script-overrides). Since 1.1. |
 | `assets` | no | Models imported from the installer's own content checkout: `from` (a branch), `model` (its path there), `as` (the name here) and, since 1.2, `rig` (`human` or `chathead`) for a rigged model. See [Imported models and rigs](#imported-models-and-rigs). |
+| `models` | no | Models the plugin's authors made, shipped in its `models/` folder: `model` (the name) and `rig` for a rigged one. See [Models you make](#models-you-make). Since 1.3. |
 
 ### Settings
 
@@ -531,6 +533,36 @@ branches the installer has. The import fails rather than guessing if the model c
 map has never seen. An npc's own skeleton is not a family: an imported npc model still needs its
 labels assigned by hand. `content/PLUGINS.md` has the measurements and the walkthrough.
 
+## Models you make
+
+A model nobody extracted can ship with the plugin. Its `.ob2` files go in the plugin's `models/`
+folder; `Install.ts` moves them to `content/models/plugins/<name>/`, the only place the packer looks.
+The manifest names each one, with its rig when it is worn:
+
+```json
+"models": [
+    { "model": "plugin_gull_isle_souwester" },
+    { "model": "plugin_gull_isle_souwester_manwear", "rig": "human" },
+    { "model": "plugin_gull_isle_souwester_head", "rig": "chathead" }
+]
+```
+
+Verification then checks those labels against this revision's own rig, as it does a relabelled
+import. Nothing translates them: a made model is labelled as this revision's models are.
+
+Any tool that writes `.ob2` will do. `tools/plugins/Ob2.ts` has a writer, `encodeOb2`, and
+`meshFromOb2` to read a model back into arrays; the writer round-trips every untextured model in
+the cache. gull_isle's sou'wester is built in code by `tools/plugins/examples/SouWester.ts`, whose
+header lists what a hat needs:
+
+- worn models sit in the player's space, y down; the bald male head's crown is at y -196, centred
+  on x 0, z -8;
+- a worn hat carries vertex label 16 and face label 12, a chathead vertex label 5 at four times the
+  size;
+- the client draws a face whose `(b - a) x (c - a)` points at the camera, so every surface winds
+  outward;
+- colours in a model are 16-bit HSL, unlike a config's `recol`, which is 15-bit RGB.
+
 ## Seams
 
 A seam is a line in an upstream file that calls into the plugin layer. Every one is marked
@@ -548,7 +580,7 @@ permanent cost the plugin layer puts on every upstream merge.
 
 ## Testing a plugin
 
-- `npx tsx --test tools/plugins/*.test.ts` runs the tooling and API unit tests.
+- `npx tsx --test "tools/plugins/**/*.test.ts"` runs the tooling and API unit tests.
 - `npx tsx tools/plugins/VerifyPluginPacks.ts` checks manifests, ids, spawns and settings.
 - The `testkit` plugin's debug commands drive a plugin from a bot or by hand: `::~npchurt <npc>
   <amount>` damages the nearest npc as if you had hit it, so its own phase and death scripts run.

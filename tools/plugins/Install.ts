@@ -19,9 +19,10 @@ import { isRig } from '#tools/plugins/import/RigMap.js';
  * which is lstat-based, so a symlinked plugin directory is silently skipped and the plugin simply
  * does not exist - with no error anywhere.
  *
- * Models are not expected in the repository. A plugin declares where its assets come from and
+ * A model taken from the game is not shipped: a plugin declares where its assets come from and
  * they are imported from this server's own content checkout, so nothing extracted is
- * redistributed.
+ * redistributed. A model the plugin's authors made themselves ships in the plugin's `models/`
+ * folder, and is moved from there to content/models/plugins/<name>/, where the packer looks.
  */
 function arg(name: string): string | undefined {
     const i = process.argv.indexOf(`--${name}`);
@@ -97,6 +98,16 @@ for (const dir of candidates) {
     const target = path.join(pluginsRoot(), name);
     fs.rmSync(target, { recursive: true, force: true });
     fs.cpSync(dir, target, { recursive: true });
+    const ownModels = path.join(target, 'models');
+    if (fs.existsSync(ownModels)) {
+        // the packer only finds models under content/models, and its script walk would trip over them here
+        const models = path.join(modelsRoot(), name);
+        fs.mkdirSync(models, { recursive: true });
+        for (const file of fs.readdirSync(ownModels).filter(f => f.endsWith('.ob2'))) {
+            fs.copyFileSync(path.join(ownModels, file), path.join(models, file));
+        }
+        fs.rmSync(ownModels, { recursive: true });
+    }
     console.log(`installed ${name} ${manifest.version}`);
     installed++;
 

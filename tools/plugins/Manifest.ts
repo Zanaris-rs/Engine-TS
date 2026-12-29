@@ -62,6 +62,12 @@ export type Manifest = {
      */
     overrides?: Record<string, string>;
     assets?: AssetSource[];
+    /**
+     * Models the plugin's authors made themselves, which ship in its `models/` folder, with the
+     * rig ("human" or "chathead") each was labelled against in this revision, so verification
+     * checks their labels as it does a relabelled import. Since API 1.3.
+     */
+    models?: { model: string; rig?: string }[];
 };
 
 export type Spawn =
@@ -204,6 +210,17 @@ export function validateManifests(enabled: (plugin: string) => boolean): { manif
         for (const asset of Array.isArray(manifest.assets) ? manifest.assets : []) {
             if (asset?.rig !== undefined && asset.rig !== 'human' && asset.rig !== 'chathead') {
                 problems.push({ plugin, message: `asset ${asset.as}: rig "${String(asset.rig)}" is not "human" or "chathead"` });
+            }
+        }
+
+        if (manifest.models !== undefined && !Array.isArray(manifest.models)) {
+            problems.push({ plugin, message: '"models" must be a list of { "model": name, "rig"?: "human" | "chathead" }' });
+        }
+        for (const own of Array.isArray(manifest.models) ? manifest.models : []) {
+            if (typeof own?.model !== 'string') {
+                problems.push({ plugin, message: `models: ${JSON.stringify(own)} has no "model" name` });
+            } else if (own.rig !== undefined && own.rig !== 'human' && own.rig !== 'chathead') {
+                problems.push({ plugin, message: `model ${own.model}: rig "${String(own.rig)}" is not "human" or "chathead"` });
             }
         }
 

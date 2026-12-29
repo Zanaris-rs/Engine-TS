@@ -4,7 +4,7 @@ import path from 'path';
 import { describe, it } from 'node:test';
 
 import Environment from '#/util/Environment.js';
-import { decodeOb2, readOb2, relabelOb2 } from '#tools/plugins/Ob2.js';
+import { decodeOb2, encodeOb2, meshFromOb2, readOb2, relabelOb2 } from '#tools/plugins/Ob2.js';
 
 /**
  * The reader hand-parses a binary format from its 18-byte trailer, and an earlier attempt at the
@@ -131,5 +131,38 @@ describe('ob2 reader', () => {
         }
 
         assert.throws(() => relabelOb2(data, new Map(), new Map()), /no mapping for vertex label/);
+    });
+
+    it('writes every untextured model back to a file that reads the same', () => {
+        let checked = 0;
+        for (const file of everyModel()) {
+            const data = fs.readFileSync(file);
+            if (data.subarray(data.length - 18)[4] !== 0) {
+                continue; // textured: the writer refuses these
+            }
+            const mesh = meshFromOb2(data);
+            const again = encodeOb2(mesh);
+            assert.ok(readOb2(again).wellFormed, file);
+            assert.deepStrictEqual(meshFromOb2(again), mesh, file);
+            checked++;
+        }
+        assert.ok(checked > 1000, `only ${checked} models checked`);
+    });
+
+    it('writes a triangle the client can read, and refuses what the format cannot hold', () => {
+        const tri = { x: [0, 100, 0], y: [0, 0, -100], z: [0, 0, 0], faces: [[0, 1, 2]] as [number, number, number][], colours: [11206] };
+        const back = decodeOb2(encodeOb2({ ...tri, vertexLabels: [16, 16, 16], faceLabels: [12], priority: 8 }));
+        assert.deepStrictEqual(
+            [Array.from(back.x), Array.from(back.y), [back.faceA[0], back.faceB[0], back.faceC[0]]],
+            [
+                [0, 100, 0],
+                [0, 0, -100],
+                [0, 1, 2]
+            ]
+        );
+        assert.deepStrictEqual(Array.from(back.vertexLabels!), [16, 16, 16]);
+        assert.throws(() => encodeOb2({ ...tri, faces: [[0, 1, 3]] }), /not one of the 3 vertices/);
+        assert.throws(() => encodeOb2({ ...tri, x: [0, 20000, 0] }), /outside what a model delta can hold/);
+        assert.throws(() => encodeOb2({ ...tri, colours: [70000] }), /not a 16-bit value/);
     });
 });
