@@ -1,7 +1,7 @@
-# Plugin API 1.2
+# Plugin API 1.3
 
 The contract between this server and the plugins that run on it. A plugin written against
-`"api": "^1.2"` keeps working on any server whose `PLUGIN_API_VERSION` is 1.x. The version lives in
+`"api": "^1.3"` keeps working on any server whose `PLUGIN_API_VERSION` is 1.x. The version lives in
 `src/plugins/ApiVersion.ts`.
 
 The API has three layers:
@@ -16,6 +16,10 @@ Most plugins need only the first two. A boss is configs, scripts and a manifest,
 server with this tooling. `content/scripts/plugins/kharzul` is a complete example of new content;
 `content/scripts/plugins/timber` is one of changing upstream's, through a script override, a
 config patch and two loc spawns.
+
+**What changed in 1.3:** map editing. A plugin can ship whole map squares that upstream does not
+have, and change upstream's squares with a map patch. `MapPatch.ts` turns an edit made in any
+`.jm2` map editor into a patch. See [The world](#the-world).
 
 **What changed in 1.2:** an asset can declare its `rig`, and the importer relabels a rigged model
 from another revision onto this one's animation groups. See [Imported models and rigs](#imported-models-and-rigs).
@@ -135,7 +139,7 @@ ground decoration included, so a spawn can never seal a doorway or stack on a fe
 A loc added at run time is sent to each player who loads its area, so the client does not draw it
 on the minimap or blend its lighting with the ground. That is fine for tens or hundreds of locs;
 past that, or for anything that needs a minimap icon, a map edit is the honest tool (see
-[The world](#the-world-proposed-for-11)).
+[The world](#the-world)).
 
 ## The content API
 
@@ -340,10 +344,11 @@ any override or patch no longer matches upstream. The packer re-checks each over
 stages, so a build run after a Lost City sync but before a plugin resync stops rather than
 compiling the plugin's script over a changed upstream.
 
-## The world (proposed for 1.1)
+## The world
 
-**Status: loc spawns are implemented (see [Spawns](#spawns)). New map squares and map patches
-are design only.** All of it is additive, and 1.0 plugins are unaffected.
+**Status: loc spawns since 1.1; new map squares and map patches since 1.3.** All of it is additive,
+and older plugins are unaffected. `content/scripts/plugins/gull_isle` uses both 1.3 features: nine
+new squares holding an island, and a patch that puts a rowing boat on the Port Sarim beach.
 
 A plugin can change the world in three ways. Pick the lightest that does the job:
 
@@ -402,19 +407,28 @@ A plugin may ship whole squares that upstream does not have:
 content/scripts/plugins/<name>/maps/m100_100.jm2
 ```
 
-- **Ids.** `map` joins the plugin id types, with its base at **4000**. The installer pins a square's
-  `m` and `l` ids in `plugin-ids.lock.json` like any other plugin id, so a square upstream adds
-  later can never take them.
+- **Ids.** `map` is a plugin id type, with its base at **4000**. A square's `m` and `l` ids are not
+  declared in `plugin.pack`: the sync gives every `maps/m{X}_{Z}.jm2` a pair and pins them in
+  `plugin-ids.lock.json` like any other plugin id, so a square upstream adds later can never take
+  them.
+- **Names for plugin configs.** A LOC, NPC or OBJ line may give a config name where the id goes,
+  and must for the plugin's own configs, whose ids differ from server to server:
+  `0 32 20: gull_isle_rowboat_back 10 0`. Upstream's configs may stay numbers. The packer resolves
+  the names, and the sync refuses a plugin-range id written as a number.
+- **Editing.** `MapPatch.ts edit <plugin> m101_101` writes the plugin's square into `content/maps`
+  with names turned into ids, where any map editor can open it; `capture` writes it back with names
+  and removes the copy. A square made from scratch in the editor is captured the same way.
 - **Placement.** A plugin square must lie outside upstream's map, and should lie well clear of it:
-  later revisions added land just past today's edge. Squares from x 100 on are the recommended
+  later revisions added land just past today's edge. Squares from x 100 to 255 are the recommended
   area. Verification fails if a plugin square already exists upstream, and the sync refuses when
   upstream grows into the plugin range, as it does for other plugin ids.
-- **Free or members.** A plugin square is members-only unless the manifest lists it under
-  `"free": ["m100_100"]`. The build adds those to the free-world list, so `maps/free2play.csv`
-  stays untouched.
+- **Members only.** A plugin square is members-only. A manifest `"free"` list, which the build
+  would add to the free-world list without touching `maps/free2play.csv`, is not implemented yet:
+  the engine reads that file itself, so it costs one more engine seam.
 - **Getting there.** A plugin square is not joined to the mainland, so players arrive by teleport,
   ship, ladder or portal, which is a script in the plugin. Past the last square the client draws
-  black, so build water or cliffs around the edge.
+  black, and the client shows about 50 tiles around the player, so ring a small area with squares
+  of open water or cliff. `gull_isle` puts its island in the middle of a 3x3 block for this reason.
 
 A plugin square is a full citizen of the map: it shows on the minimap, has blended lighting, and
 costs nothing at run time however many locs it holds.
@@ -436,14 +450,21 @@ LOC- 0 20 20: 1278 10 0                           # remove a tree
 LOC+ 0 12 34: smithy_forge 10 1                   # add a loc, by name
 NPC- 0 28 15: 149
 NPC+ 0 14 30: forge_master
+OBJ- 0 13 33: 995 10
 OBJ+ 0 13 33: bronze_bar 1                        # a ground item
 ```
 
+A tile is compared in upstream's token order (height, overlay, flags, underlay), so an editor that
+writes the tokens in another order makes no difference. `-` stands for a tile with no line.
+
 - **Names, not numbers.** `LOC+`, `NPC+` and `OBJ+` take config names, so a patch can place the
-  plugin's own assets, and the plugin id system resolves them. `LOC-` and `NPC-` give the exact
-  line being removed.
-- **Applied at build time.** The packer reads each square, applies every enabled plugin's patch
-  for it, then compiles as usual. Upstream's `.jm2` files never change in git, so a revision bump
+  plugin's own assets, and the plugin id system resolves them. `LOC-`, `NPC-` and `OBJ-` give the
+  exact line being removed. A `LOC+` into a slot that is taken (a tile holds one wall, one wall
+  decoration, one centrepiece and one ground decoration) fails; remove the old loc first. The
+  patch applies its removals first, then tiles, then additions.
+- **Applied at build time.** The sync checks every patch against upstream and records it in
+  `scripts/plugins/_generated/build.json`. The packer reads each square, applies the patches
+  recorded for it, then compiles as usual. Upstream's `.jm2` files never change in git, so a revision bump
   merges them cleanly. A disabled plugin's patches are skipped.
 - **Stale patches stop the build.** If a tile no longer holds the value a line expects, because
   upstream changed it, the build fails with the square, the tile, and what is there now. Nothing
@@ -452,23 +473,37 @@ OBJ+ 0 13 33: bronze_bar 1                        # a ground item
   the same tile, or one removing a loc the other's patch expects, fail verification by naming both
   plugins.
 
-**Making a patch.** Nobody needs to write one by hand. Copy the square, edit it in any `.jm2`
-editor, then run `npx tsx tools/plugins/MapPatch.ts diff <original> <edited> > m50_50.patch`.
-`MapPatch.ts apply` and `MapPatch.ts check` run the same code the build does, for one square.
+**Making a patch.** Nobody needs to write one by hand. The map editors (AmVoidGuy's
+LostCityMapEditor and its 2004sp fork, LostEngine) save straight into `content/maps`, so:
 
-**The seam.** Map patches would cost one more seam, in the packer's map reader
-(`tools/pack/map/Maps.ts`), which would take the API to ten seams. New squares and loc spawns add
-none: the squares are new files, and the spawns run from `content_spawns`.
+```sh
+npx tsx tools/plugins/MapPatch.ts edit gull_isle m47_50       # upstream + the plugin's patch, into content/maps
+# ...open m47_50 in the editor, change it, save...
+npx tsx tools/plugins/MapPatch.ts capture gull_isle --restore # every changed square becomes a patch; upstream goes back
+npx tsx tools/plugins/SyncPluginPacks.ts && npm run build
+```
 
-### Verification added in 1.1
+`capture` compares each square with git `HEAD`, writes additions by config name, and writes nothing
+for a square that ends up identical. `MapPatch.ts diff <before> <after>` prints the patch between
+any two files, and `MapPatch.ts check` runs the sync's checks for every plugin. A new square needs
+none of this: edit the plugin's own `.jm2` directly.
 
-`VerifyPluginPacks.ts` gains these checks (1 and 5 are implemented for loc spawns):
+**The seams.** Map patches and plugin squares cost two seams in the packer. The map reader
+(`tools/pack/map/Maps.ts`) takes a plugin square's file, applies patches, and re-packs a square
+whose patch changed. The versionlist (`tools/pack/media/VersionList.ts`) indexes squares up to
+x 255 instead of 99, so the client can find squares from x 100. Loc spawns add none: they run from
+`content_spawns`.
 
-1. Every loc spawn's tile is free, and the loc does not block a walkable upstream path.
-2. Every plugin square lies outside upstream's map, inside the plugin map range, and is pinned in
-   the lock file.
-3. Every patch line's expected value matches upstream at the revision being built.
-4. No two enabled plugins change the same tile, or depend on a line another removes.
+### Verification of the world
+
+The sync and `VerifyPluginPacks.ts` check:
+
+1. Every loc spawn's tile holds no upstream loc. (Whether the loc blocks a walkable upstream path
+   is not checked yet.)
+2. Every plugin square is absent from upstream's map, is shipped by one plugin only, and has its
+   map ids inside the plugin range and pinned in the lock file.
+3. Every patch line's expected value matches upstream as it is checked out.
+4. No two enabled plugins change the same tile, or remove the same line.
 5. Every name a spawn or patch uses resolves to a config.
 
 ## Imported models and rigs
@@ -499,9 +534,10 @@ labels assigned by hand. `content/PLUGINS.md` has the measurements and the walkt
 ## Seams
 
 A seam is a line in an upstream file that calls into the plugin layer. Every one is marked
-`// @plugin-hook` and listed in `tools/plugins/VerifySeams.ts`, which CI runs. API 1.2 has nine
-seams: three in the engine (`onIdleTimer`, `onLogin`, `onCycle`), two in the packer (script
-overrides in `Compiler.ts`, config patches in `Configs.ts`), and four in content (the `login`,
+`// @plugin-hook` and listed in `tools/plugins/VerifySeams.ts`, which CI runs. API 1.3 has eleven
+seams: three in the engine (`onIdleTimer`, `onLogin`, `onCycle`), four in the packer (script
+overrides in `Compiler.ts`, config patches in `Configs.ts`, map patches and plugin squares in
+`Maps.ts` and `VersionList.ts`), and four in content (the `login`,
 `logout` and `npc_death` dispatchers, plus the plugin check in the content workflow).
 
 `onWorldReady` and declared spawns need no seam of their own, because both run from the first

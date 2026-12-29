@@ -1,7 +1,9 @@
 import fs from 'fs';
 import path from 'path';
 
+import IdPack from '#tools/pack/core/IdPack.js';
 import { applyPatches, ConfigPatch, readPluginPatches } from '#tools/plugins/ConfigPatches.js';
+import { applyMapPatches, MapPatch, parseSquare, pluginIdsInSquare, readPluginMaps, resolveSquareNames, Resolver, serializeSquare, touched } from '#tools/plugins/MapPatches.js';
 import { blankScripts, hashScript, pluginScriptHeaders, splitScripts, upstreamScripts } from '#tools/plugins/Overrides.js';
 
 /**
@@ -14,7 +16,9 @@ import { blankScripts, hashScript, pluginScriptHeaders, splitScripts, upstreamSc
 
 export type PlannedOverride = { plugin: string; header: string; file: string; hash: string };
 export type PlannedPatch = ConfigPatch & { file: string };
-export type BuildPlan = { overrides: PlannedOverride[]; patches: PlannedPatch[] };
+/** A plugin's own map square (API 1.3); `file` is content-relative. */
+export type PlannedSquare = { plugin: string; square: string; file: string };
+export type BuildPlan = { overrides: PlannedOverride[]; patches: PlannedPatch[]; maps: MapPatch[]; squares: PlannedSquare[] };
 
 export const PLAN_FILE = 'scripts/plugins/_generated/build.json';
 
@@ -56,10 +60,30 @@ function configFile(contentDir: string, type: string, name: string, cache: Map<s
     return index.get(name) ?? null;
 }
 
+/**
+ * Config names for map patch additions: this checkout's packs, plus `extra` - the plugin ids the
+ * sync has just allocated, which are not in the packs until it writes them.
+ */
+export function packResolver(contentDir: string, extra: { type: string; name: string; id: number }[] = []): Resolver {
+    const packs = new Map<string, IdPack>();
+    return (type, name) => {
+        const own = extra.find(e => e.type === type && e.name === name);
+        if (own) {
+            return own.id;
+        }
+        let pack = packs.get(type);
+        if (!pack) {
+            pack = new IdPack(type, path.join(contentDir, 'pack')).load();
+            packs.set(type, pack);
+        }
+        return pack.getByName(name);
+    };
+}
+
 /** Work out and check the plan. Returns problems rather than throwing, so the sync lists them all. */
-export function makeBuildPlan(contentDir: string, plugins: PluginInput[]): { plan: BuildPlan; problems: string[] } {
+export function makeBuildPlan(contentDir: string, plugins: PluginInput[], resolve: Resolver = packResolver(contentDir)): { plan: BuildPlan; problems: string[] } {
     const problems: string[] = [];
-    const plan: BuildPlan = { overrides: [], patches: [] };
+    const plan: BuildPlan = { overrides: [], patches: [], maps: [], squares: [] };
 
     const wantsOverrides = plugins.some(p => Object.keys(p.overrides).length > 0);
     const upstream = wantsOverrides ? upstreamScripts(contentDir) : new Map();
@@ -126,6 +150,81 @@ export function makeBuildPlan(contentDir: string, plugins: PluginInput[]): { pla
         }
     }
 
+    // API 1.3: plugin map squares and map patches
+    const squareOwner = new Map<string, string>();
+    const maps: MapPatch[] = [];
+    for (const plugin of plugins) {
+        const found = readPluginMaps(plugin.name, plugin.dir);
+        problems.push(...found.errors);
+        for (const { square, file } of found.squares) {
+            if (fs.existsSync(path.join(contentDir, 'maps', `${square}.jm2`))) {
+                problems.push(`${plugin.name}/maps/${square}.jm2: upstream already has square ${square} - change it with ${square}.patch instead`);
+                continue;
+            }
+            const other = squareOwner.get(square);
+            if (other) {
+                problems.push(`square ${square} is shipped by both ${other} and ${plugin.name}`);
+                continue;
+            }
+            squareOwner.set(square, plugin.name);
+            const where = `${plugin.name}/maps/${square}.jm2`;
+            try {
+                const parsed = parseSquare(fs.readFileSync(file, 'utf8'), where);
+                for (const line of pluginIdsInSquare(parsed)) {
+                    problems.push(`${where}: "${line}" gives a plugin id as a number - write the config name instead, so the square installs on any server`);
+                }
+                resolveSquareNames(parsed, resolve, where);
+            } catch (err) {
+                problems.push((err as Error).message);
+                continue;
+            }
+            plan.squares.push({ plugin: plugin.name, square, file: path.relative(contentDir, file).split(path.sep).join('/') });
+        }
+        maps.push(...found.patches);
+    }
+
+    const tileOwner = new Map<string, string>();
+    const removeOwner = new Map<string, string>();
+    for (const patch of maps) {
+        if (!fs.existsSync(path.join(contentDir, 'maps', `${patch.square}.jm2`))) {
+            const owner = squareOwner.get(patch.square);
+            problems.push(owner ? `${patch.source}: ${patch.square} is ${owner}'s own square - edit its .jm2 instead of patching it` : `${patch.source}: upstream has no square ${patch.square}`);
+            continue;
+        }
+        const { tiles, removes } = touched(patch);
+        for (const tile of tiles) {
+            const key = `${patch.square} ${tile}`;
+            const other = tileOwner.get(key);
+            if (other && other !== patch.plugin) {
+                problems.push(`${patch.source}: tile ${tile} of ${patch.square} is changed by both ${other} and ${patch.plugin}`);
+            }
+            tileOwner.set(key, patch.plugin);
+        }
+        for (const line of removes) {
+            const key = `${patch.square} ${line}`;
+            const other = removeOwner.get(key);
+            if (other && other !== patch.plugin) {
+                problems.push(`${patch.source}: ${line} in ${patch.square} is removed by both ${other} and ${patch.plugin}`);
+            }
+            removeOwner.set(key, patch.plugin);
+        }
+        plan.maps.push(patch);
+    }
+
+    // every map patch must apply cleanly to today's upstream square
+    for (const square of new Set(plan.maps.map(p => p.square))) {
+        try {
+            const text = fs.readFileSync(path.join(contentDir, 'maps', `${square}.jm2`), 'utf8');
+            applyMapPatches(
+                parseSquare(text, `maps/${square}.jm2`),
+                plan.maps.filter(p => p.square === square),
+                resolve
+            );
+        } catch (err) {
+            problems.push(err instanceof Error ? err.message : String(err));
+        }
+    }
+
     return { plan, problems };
 }
 
@@ -135,7 +234,11 @@ export function serializePlan(plan: BuildPlan): string {
 
 // --- the packer's side ---------------------------------------------------------------------
 
-const EMPTY: BuildPlan = { overrides: [], patches: [] };
+const EMPTY: BuildPlan = { overrides: [], patches: [], maps: [], squares: [] };
+
+function parsePlan(text: string): BuildPlan {
+    return text ? { ...EMPTY, ...(JSON.parse(text) as Partial<BuildPlan>) } : EMPTY;
+}
 let cached: { src: string; text: string; plan: BuildPlan } | null = null;
 
 export function readBuildPlan(src: string): { plan: BuildPlan; text: string } {
@@ -144,7 +247,7 @@ export function readBuildPlan(src: string): { plan: BuildPlan; text: string } {
     if (cached && cached.src === src && cached.text === text) {
         return cached;
     }
-    const plan = text ? (JSON.parse(text) as BuildPlan) : EMPTY;
+    const plan = parsePlan(text);
     cached = { src, text, plan };
     return cached;
 }
@@ -223,6 +326,46 @@ export function changedPatchFiles(src: string, previousText: string): string[] {
     if (text === previousText) {
         return [];
     }
-    const previous: BuildPlan = previousText ? (JSON.parse(previousText) as BuildPlan) : EMPTY;
+    const previous = parsePlan(previousText);
     return [...new Set([...previous.patches, ...plan.patches].map(p => p.file))];
+}
+
+// --- the map packer's side (API 1.3) ---------------------------------------------------------
+
+/** For the map packer: the content-relative source of square `m{xz}` when a plugin ships it, else null. */
+export function pluginSquareFile(src: string, xz: string): string | null {
+    return readBuildPlan(src).plan.squares.find(s => s.square === `m${xz}`)?.file ?? null;
+}
+
+/** For the map packer: resolve a plugin square's names, or apply every enabled plugin's patches for square `m{xz}`. */
+export function patchMapText(src: string, xz: string, text: string, resolve: Resolver): string {
+    const { plan } = readBuildPlan(src);
+    const own = plan.squares.find(s => s.square === `m${xz}`);
+    if (own) {
+        // a plugin's own square names its plugin configs; nothing patches it
+        return serializeSquare(resolveSquareNames(parseSquare(text, own.file), resolve, own.file));
+    }
+    const patches = plan.maps.filter(p => p.square === `m${xz}`);
+    if (patches.length === 0) {
+        return text;
+    }
+    return serializeSquare(applyMapPatches(parseSquare(text, `maps/m${xz}.jm2`), patches, resolve));
+}
+
+/** The part of the plan the map packer depends on, stored between builds. */
+export function mapPlanText(src: string): string {
+    const { plan } = readBuildPlan(src);
+    return JSON.stringify({ maps: plan.maps, squares: plan.squares });
+}
+
+/** Squares (`xz`) to re-pack because their patches or plugin source changed since the last build. */
+export function changedPluginSquares(src: string, previousText: string): string[] {
+    const text = mapPlanText(src);
+    if (text === previousText) {
+        return [];
+    }
+    const previous = previousText ? (JSON.parse(previousText) as Pick<BuildPlan, 'maps' | 'squares'>) : { maps: [], squares: [] };
+    const now = JSON.parse(text) as Pick<BuildPlan, 'maps' | 'squares'>;
+    const all = [...previous.maps, ...now.maps, ...previous.squares, ...now.squares].map(p => p.square.substring(1));
+    return [...new Set(all)];
 }

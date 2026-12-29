@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 
 import Environment from '#/util/Environment.js';
-import { makeBuildPlan, PLAN_FILE, serializePlan } from '#tools/plugins/BuildPlan.js';
+import { makeBuildPlan, packResolver, PLAN_FILE, serializePlan } from '#tools/plugins/BuildPlan.js';
 import { readManifest } from '#tools/plugins/Manifest.js';
 
 import { pluginStates, write as generateContent } from '#tools/plugins/GenerateContent.js';
@@ -50,7 +50,7 @@ if (!check) {
     }
 }
 
-// API 1.1: script overrides and config patches, checked against upstream and written for the packer
+// API 1.1 and 1.3: script overrides, config patches, map patches and plugin squares, checked against upstream and written for the packer
 {
     const contentDir = path.resolve(Environment.build.srcDir);
     const enabled = new Set(
@@ -59,16 +59,17 @@ if (!check) {
             .map(s => s.name)
     );
     const inputs = plugins.filter(name => enabled.has(name)).map(name => ({ name, dir: path.join(contentDir, 'scripts', 'plugins', name), overrides: readManifest(name)?.overrides ?? {} }));
-    const { plan, problems } = makeBuildPlan(contentDir, inputs);
+    const { plan, problems } = makeBuildPlan(contentDir, inputs, packResolver(contentDir, entries));
 
     for (const problem of problems) {
         console.error(`PLAN   ${problem}`);
     }
     if (problems.length > 0) {
-        console.error('\nA plugin override or config patch no longer matches upstream. Nothing was written.');
+        console.error('\nA plugin override, config patch or map patch no longer matches upstream. Nothing was written.');
         process.exit(1);
     }
 
+    const planSummary = `${plan.overrides.length} override(s), ${plan.patches.length} config patch(es), ${plan.maps.length} map patch(es), ${plan.squares.length} plugin square(s)`;
     const file = path.join(contentDir, PLAN_FILE);
     const expected = serializePlan(plan);
     const actual = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
@@ -79,10 +80,10 @@ if (!check) {
         } else {
             fs.mkdirSync(path.dirname(file), { recursive: true });
             fs.writeFileSync(file, expected);
-            console.log(`wrote  ${PLAN_FILE} (${plan.overrides.length} override(s), ${plan.patches.length} config patch(es))`);
+            console.log(`wrote  ${PLAN_FILE} (${planSummary})`);
         }
-    } else if (plan.overrides.length + plan.patches.length > 0) {
-        console.log(`plan   ${plan.overrides.length} override(s), ${plan.patches.length} config patch(es), all current`);
+    } else if (plan.overrides.length + plan.patches.length + plan.maps.length + plan.squares.length > 0) {
+        console.log(`plan   ${planSummary}, all current`);
     }
 }
 

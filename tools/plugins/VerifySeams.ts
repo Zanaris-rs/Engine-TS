@@ -36,6 +36,17 @@ const SEAM_MANIFEST: { file: string; markers: number; hint: string }[] = [
         hint: 'import from BuildPlan; wrap b.readText(file) in patchConfigText in encodeFile; mark changedPatchFiles dirty in packConfigs; store fp/plugin-plan after the type loop'
     },
     {
+        // map seams (API 1.3): plugin squares, map patches, and their dirty tracking
+        file: 'tools/pack/map/Maps.ts',
+        markers: 5,
+        hint: 'import from BuildPlan; compute changedPluginSquares before the square loop; `pluginSquareFile(b.src, xz) ?? maps/m${xz}.jm2` as the file; skip only when neither it nor pluginSquares changed; wrap b.readText(file) in patchMapText; store fp/plugin-maps at the end'
+    },
+    {
+        file: 'tools/pack/media/VersionList.ts',
+        markers: 1,
+        hint: 'the map_index region loop runs mapX to 256, not 100, so squares from x 100 reach the client'
+    },
+    {
         // content seams: RuneScript triggers are single-owner, so core has to call the generated
         // dispatcher for plugins to react to login or logout at all
         file: '../content/scripts/login_logout/login.rs2',

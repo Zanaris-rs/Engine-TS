@@ -82,6 +82,31 @@ export function readFragments(): RawEntry[] {
         entries.push(...parseFragment(fs.readFileSync(file, 'utf8'), plugin, file));
     }
 
+    entries.push(...squareEntries());
+    return entries;
+}
+
+/**
+ * Map ids for every plugin square (API 1.3). A square is `scripts/plugins/<name>/maps/m{X}_{Z}.jm2`
+ * and needs two file ids, `m{X}_{Z}` for its terrain and `l{X}_{Z}` for its locs. They are derived
+ * from the files rather than declared, and pinned in the lock like any other id.
+ */
+export function squareEntries(): RawEntry[] {
+    const entries: RawEntry[] = [];
+    for (const plugin of listPlugins()) {
+        const dir = path.join(pluginsRoot(), plugin, 'maps');
+        if (!fs.existsSync(dir)) {
+            continue;
+        }
+        for (const name of fs.readdirSync(dir).sort()) {
+            const m = name.match(/^m(\d+_\d+)\.jm2$/);
+            if (m) {
+                const file = path.join(dir, name);
+                entries.push({ type: 'map', id: 'auto', name: `m${m[1]}`, plugin, file, line: 1 });
+                entries.push({ type: 'map', id: 'auto', name: `l${m[1]}`, plugin, file, line: 1 });
+            }
+        }
+    }
     return entries;
 }
 
@@ -105,6 +130,10 @@ export function parseFragment(text: string, plugin: string, file: string): RawEn
             }
 
             const [type, rawId, name] = parts;
+
+            if (type === 'map') {
+                throw new Error(`${file}:${i + 1}: map ids are not declared - each maps/m{X}_{Z}.jm2 in the plugin gets its own`);
+            }
 
             if (!isPluginPackType(type)) {
                 throw new Error(`${file}:${i + 1}: unknown pack type "${type}" (expected one of ${PLUGIN_PACK_TYPES.join(', ')})`);

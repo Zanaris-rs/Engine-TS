@@ -99,7 +99,8 @@ export function packVersionList(b: Build, mapsChanged: boolean): void {
     }
 
     const regions: number[] = [];
-    for (let mapX = 0; mapX < 100; mapX++) {
+    for (let mapX = 0; mapX < 256; mapX++) {
+        // @plugin-hook: plugin squares sit from x 100 (API 1.3)
         for (let mapZ = 0; mapZ < 255; mapZ++) {
             if (maps.getByName(`m${mapX}_${mapZ}`) !== -1) {
                 regions.push((mapX << 8) | mapZ);

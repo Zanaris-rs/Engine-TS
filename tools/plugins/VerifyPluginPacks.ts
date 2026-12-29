@@ -7,7 +7,7 @@ import { PLUGIN_ID_BASE, PLUGIN_ID_CEILING, PLUGIN_PACK_TYPES } from '#tools/plu
 import { decodeOb2, readOb2 } from '#tools/plugins/Ob2.js';
 import { Rig, rigLabels } from '#tools/plugins/import/RigMap.js';
 import { upstreamLocAt } from '#tools/plugins/UpstreamMap.js';
-import { makeBuildPlan, PLAN_FILE, serializePlan } from '#tools/plugins/BuildPlan.js';
+import { makeBuildPlan, packResolver, PLAN_FILE, serializePlan } from '#tools/plugins/BuildPlan.js';
 import { parseCoordLiteral } from '#/plugins/Coord.js';
 import { pluginStates } from '#tools/plugins/GenerateContent.js';
 import { validateManifests } from '#tools/plugins/Manifest.js';
@@ -101,15 +101,18 @@ for (const [name, manifest] of manifests) {
 {
     const contentDir = path.resolve(Environment.build.srcDir);
     const inputs = [...manifests.entries()].filter(([name]) => states.get(name)).map(([name, manifest]) => ({ name, dir: path.join(contentDir, 'scripts', 'plugins', name), overrides: manifest.overrides ?? {} }));
-    const { plan, problems: planProblems } = makeBuildPlan(contentDir, inputs);
+    const { plan, problems: planProblems } = makeBuildPlan(contentDir, inputs, packResolver(contentDir, entries));
     for (const problem of planProblems) {
-        fail(problem, 'see "Script overrides" and "Config patches" in PLUGIN_API.md');
+        fail(problem, 'see "Script overrides", "Config patches" and "Map patches" in PLUGIN_API.md');
     }
     const planFile = path.join(contentDir, PLAN_FILE);
     if (planProblems.length === 0 && (fs.existsSync(planFile) ? fs.readFileSync(planFile, 'utf8') : '') !== serializePlan(plan)) {
         fail(`${PLAN_FILE} is out of date`, 'run: npx tsx tools/plugins/SyncPluginPacks.ts');
     } else if (planProblems.length === 0 && plan.overrides.length + plan.patches.length > 0) {
         ok(`${plan.overrides.length} script override(s) and ${plan.patches.length} config patch(es) match upstream`);
+    }
+    if (planProblems.length === 0 && plan.maps.length + plan.squares.length > 0) {
+        ok(`${plan.maps.length} map patch(es) apply to upstream, ${plan.squares.length} plugin square(s) clear of upstream's map`);
     }
 }
 for (const problem of [...pluginStates().values()].flatMap(s => s.problems)) {

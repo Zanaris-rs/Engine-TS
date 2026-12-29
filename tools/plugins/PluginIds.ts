@@ -11,7 +11,7 @@
  * missing model, and the client's on-demand loop never requests a version-0 file. The cost is
  * memory for default config objects across the gap - roughly 13-15 MB for the bases below.
  */
-export const PLUGIN_PACK_TYPES = ['obj', 'loc', 'npc', 'model', 'seq', 'spotanim', 'varp', 'varbit'] as const;
+export const PLUGIN_PACK_TYPES = ['obj', 'loc', 'npc', 'model', 'seq', 'spotanim', 'varp', 'varbit', 'map'] as const;
 
 export type PluginPackType = (typeof PLUGIN_PACK_TYPES)[number];
 
@@ -34,6 +34,11 @@ export const PLUGIN_ID_BASE: Record<PluginPackType, number> = {
     // array - but upstream grows fast here (178 at 289, 2112 at 377), so the base has to sit
     // well clear of that.
     varbit: 4000,
+
+    // map file ids (API 1.3): each plugin square takes two, m{X}_{Z} and l{X}_{Z}, derived from
+    // its maps/*.jm2 rather than declared. Upstream uses 0-1109 at 289; the client keys map files
+    // by a 16-bit id in the versionlist's map_index.
+    map: 4000,
 
     // npc is the exception. Npc type ids are packed into 11 bits by the player/npc info encoder
     // (`src/network/rsbuf/info.ts` -> `pbit(11, ntype)`), and `pbit` masks silently rather than
@@ -65,7 +70,10 @@ export const PLUGIN_ID_CEILING: Record<PluginPackType, number> = {
     loc: 16384,
 
     // 11-bit protocol limit in the info encoder, and pbit masks silently too.
-    npc: 2048
+    npc: 2048,
+
+    // map_index stores file ids as u16; the packer's index buffer is the tighter bound
+    map: 50000
 };
 
 export function isPluginPackType(value: string): value is PluginPackType {
