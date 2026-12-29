@@ -4,7 +4,8 @@ import path from 'path';
 import { describe, it } from 'node:test';
 
 import { souwesterDir, souwesterModels } from '#tools/plugins/examples/SouWester.js';
-import { encodeOb2 } from '#tools/plugins/Ob2.js';
+import Environment from '#/util/Environment.js';
+import { encodeOb2, meshFromOb2 } from '#tools/plugins/Ob2.js';
 
 /**
  * The sou'wester ships as files, but its source is the generator. These keep the two together and
@@ -36,6 +37,19 @@ describe("gull_isle's sou'wester", () => {
         }
         // only the brim's underside faces back towards the head, by design
         assert.ok(inward <= 28, `${inward} faces point into the hat`);
+    });
+
+    it('puts the long brim over the back of the neck, away from the face', () => {
+        // upstream's own heads face -z: the bald head's nose is at z -20, and long hair falls to +z
+        const nose = meshFromOb2(fs.readFileSync(path.resolve(Environment.build.srcDir, 'models/human/man/head/man_head_bald.ob2')));
+        const noseZ = Math.min(...nose.z.filter((_, i) => nose.x[i] === 0 && nose.y[i] > -185 && nose.y[i] < -170));
+        assert.ok(noseZ < -15, `the bald head's nose is at z ${noseZ}, so the face is no longer towards -z`);
+
+        const m = souwesterModels().plugin_gull_isle_souwester_manwear;
+        const brim = m.x.map((_, i) => i).filter(i => m.y[i] > -190);
+        const front = Math.min(...brim.map(i => m.z[i]));
+        const back = Math.max(...brim.map(i => m.z[i]));
+        assert.ok(back - -8 > -8 - front + 5, `the brim reaches ${back - -8} behind and ${-8 - front} in front`);
     });
 
     it('is labelled so the head animates it', () => {

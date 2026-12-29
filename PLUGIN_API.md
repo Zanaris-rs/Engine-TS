@@ -556,7 +556,8 @@ the cache. gull_isle's sou'wester is built in code by `tools/plugins/examples/So
 header lists what a hat needs:
 
 - worn models sit in the player's space, y down; the bald male head's crown is at y -196, centred
-  on x 0, z -8;
+  on x 0, z -8, and the face is towards -z (the first sou'wester was worn back to front by
+  assuming +z);
 - a worn hat carries vertex label 16 and face label 12, a chathead vertex label 5 at four times the
   size;
 - the client draws a face whose `(b - a) x (c - a)` points at the camera, so every surface winds

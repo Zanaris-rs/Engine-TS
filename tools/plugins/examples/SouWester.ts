@@ -16,7 +16,8 @@ import { encodeOb2, Ob2Mesh } from '#tools/plugins/Ob2.js';
  * from upstream's own hats and heads (man_hat_piratehat, man_head_bald and their woman and
  * chathead versions):
  * - worn models sit in the player's space: y grows downward, the bald male head's crown is at
- *   y -196, centred on x 0, z -8, and faces +z. The female head is about 3 units lower and 8% smaller.
+ *   y -196, centred on x 0, z -8, and the face is towards -z: the nose is at z -20 and long hair
+ *   falls towards +z. The female head is about 3 units lower and 8% smaller.
  * - a worn hat carries vertex label 16 and face label 12 on every vertex and face, so the head's
  *   animations move it. A chathead hat carries vertex label 5, no face labels, at 4x scale, offset
  *   (0, 717, 20) from the worn male model.
@@ -43,7 +44,7 @@ function build(): { mesh: Ob2Mesh; parts: ('crown' | 'cord' | 'brim')[] } {
     const colours: number[] = [];
     const parts: ('crown' | 'cord' | 'brim')[] = [];
 
-    // a ring of SEGMENTS vertices; angle 0 faces front (+z)
+    // a ring of SEGMENTS vertices; angle 0 points to the back of the head (+z), pi to the face
     const ring = (y: (a: number) => number, rx: (a: number) => number, rz: (a: number) => number): number => {
         const start = verts.length;
         for (let i = 0; i < SEGMENTS; i++) {
@@ -85,8 +86,8 @@ function build(): { mesh: Ob2Mesh; parts: ('crown' | 'cord' | 'brim')[] } {
     }
 
     // the brim: short at the front, long and drooping at the back, as a sou'wester sheds rain
-    const reach = (a: number) => 19.5 - 4.5 * Math.cos(a);
-    const droop = (a: number) => -188 + 2.5 * (1 - Math.cos(a));
+    const reach = (a: number) => 19.5 + 4.5 * Math.cos(a);
+    const droop = (a: number) => -188 + 2.5 * (1 + Math.cos(a));
     const outerTop = ring(droop, reach, reach);
     const outerBottom = ring(a => droop(a) + 1.5, reach, reach);
     const innerBottom = ring(k(-187.5), k(13), k(13.5));
