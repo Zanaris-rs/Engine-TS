@@ -1,14 +1,14 @@
-# Plugin API 1.3
+# Plugin API 1.4
 
 The contract between this server and the plugins that run on it. A plugin written against
-`"api": "^1.3"` keeps working on any server whose `PLUGIN_API_VERSION` is 1.x. The version lives in
+`"api": "^1.4"` keeps working on any server whose `PLUGIN_API_VERSION` is 1.x. The version lives in
 `src/plugins/ApiVersion.ts`.
 
 The API has three layers:
 
 | layer | written in | who writes it | what it reaches |
 | --- | --- | --- | --- |
-| **manifest** | `plugin.json` | everyone | identity, target revision and API, settings, spawns, overrides, assets |
+| **manifest** | `plugin.json` | everyone | identity, target revision and API, settings, spawns, overrides, assets, sprites |
 | **content API** | RuneScript and configs | community content: bosses, quests, items | the game's own script commands, plus the hooks below |
 | **engine API** | TypeScript | server operators, reviewed code | the `ctx` facade in `src/plugins/api.ts` |
 
@@ -16,6 +16,12 @@ Most plugins need only the first two. A boss is configs, scripts and a manifest,
 server with this tooling. `content/scripts/plugins/kharzul` is a complete example of new content;
 `content/scripts/plugins/timber` is one of changing upstream's, through a script override, a
 config patch and two loc spawns.
+
+**What changed in 1.4:** sprites and interfaces. A plugin can ship its own sprites, declared under
+`sprites`; see [Plugin sprites](#plugin-sprites). It can replace an upstream interface with its
+own copy, pinned to a hash of upstream's file under `interfaces`, and add interfaces of its own;
+see [Interface overrides](#interface-overrides). Interface ids now have a plugin range, read off
+the plugin's `.if` files rather than declared.
 
 **What changed in 1.3:** map editing. A plugin can ship whole map squares that upstream does not
 have, and change upstream's squares with a map patch. `MapPatch.ts` turns an edit made in any
@@ -78,6 +84,8 @@ in CI and before every build.
 | `overrides` | no | Upstream scripts this plugin replaces, each with the hash of upstream's version. See [Script overrides](#script-overrides). Since 1.1. |
 | `assets` | no | Models imported from the installer's own content checkout: `from` (a branch), `model` (its path there), `as` (the name here) and, since 1.2, `rig` (`human` or `chathead`) for a rigged model. See [Imported models and rigs](#imported-models-and-rigs). |
 | `models` | no | Models the plugin's authors made, shipped in its `models/` folder: `model` (the name) and `rig` for a rigged one. See [Models you make](#models-you-make). Since 1.3. |
+| `sprites` | no | Sprites the plugin ships, each `{ "sprite": "plugin_<plugin>_..." }`. See [Plugin sprites](#plugin-sprites). Since 1.4. |
+| `interfaces` | no | Upstream interfaces this plugin replaces, as `"<interface>": "<hash>"`. See [Interface overrides](#interface-overrides). Since 1.4. |
 
 ### Settings
 
@@ -154,8 +162,9 @@ already the game's API. The plugin layer adds three things.
 The plugin declares the ids it needs as symbols in `plugin.pack` (`npc auto kharzul`), and the
 installing server allocates them from reserved ranges and pins them in
 `content/pack/plugin-ids.lock.json`. Server-side-only types (varn, vars, hunt, param, enum,
-struct, dbtable, dbrow, mesanim, category) need no declaration: the build names them itself. The
-id ranges and their reasons are in `content/PLUGINS.md`.
+struct, dbtable, dbrow, mesanim, category) need no declaration: the build names them itself. Nor
+do map squares and interfaces: the sync reads their ids off the plugin's `maps/` and `.if` files.
+The id ranges and their reasons are in `content/PLUGINS.md`.
 
 ### Flags
 
@@ -333,13 +342,64 @@ folder:
   a patched file behaves exactly as if upstream had written it that way. A changed patch re-encodes
   only the files it touches.
 
+### Interface overrides
+
+**Since 1.4.** A plugin replaces an upstream interface by shipping a file of the same name in its
+own `interfaces/` folder and listing it, with a hash of upstream's file, under `interfaces`:
+
+```json
+"interfaces": { "prayer": "040b98d914" }
+```
+
+```
+content/scripts/plugins/necromancy/interfaces/prayer.if
+```
+
+- **Get the hash** with `npx tsx tools/plugins/Overrides.ts hash --interface prayer`.
+  `Overrides.ts show --interface prayer` prints upstream's file and where it is; copy it into the
+  plugin's `interfaces/` folder and change it there.
+- **The hash** is of upstream's whole `.if` file, ignoring trailing whitespace on each line, the
+  same ten digits as a script override's. A whole file is replaced, never patched line by line.
+- **Ids.** A component with the same name as one of upstream's keeps upstream's id, so every
+  upstream script naming `prayer:prayer_thickskin` still finds it. A new component takes an id
+  from the plugin range (see [New interfaces](#new-interfaces)). A component the replacement drops
+  keeps its id and packs empty.
+- **One owner.** Two plugins overriding one interface fail the sync, naming both. A plugin file
+  named like an upstream interface but not listed under `interfaces` fails too, so a plugin cannot
+  replace one by accident.
+- **How it packs.** The packer keys interfaces by file name. Through a seam in
+  `tools/pack/interface/Interfaces.ts` it packs the plugin's file in place of upstream's and leaves
+  upstream's out. It re-checks the hash as it packs, so a build after a Lost City change to the
+  interface stops rather than packing the plugin's copy over it.
+- **Disabling the plugin** and re-syncing puts upstream's interface back. The plugin's new
+  components keep their ids, packed empty, so its scripts still compile.
+
+### New interfaces
+
+A plugin's own interface is a `.if` file in its `interfaces/` folder with a name upstream does not
+use, such as `content/scripts/plugins/necromancy/interfaces/necromancy.if`. It needs no manifest
+entry and no `plugin.pack` line: the sync gives the interface and every component in it an id from
+the plugin range, pins them in `plugin-ids.lock.json`, and adds them to `content/pack/interface.pack`
+and `interface.order`. Like every plugin id they never move, and a removed component's id is
+tombstoned. Re-sync after adding or renaming a component; the packer refuses a plugin component
+with no id rather than handing out one upstream will want next.
+
+Interface names are global, so two plugins cannot ship interfaces of the same name. If upstream
+later adds an interface with a plugin's name, the sync reports the plugin's file as an undeclared
+override.
+
+Script reaches a new interface as it does any other: `if_settab(necromancy, ^tab_prayer)`,
+`[if_button,necromancy:raise_fisher]`. A disabled plugin's interfaces stay in the cache, as its
+configs do.
+
 ### The build plan
 
-`SyncPluginPacks.ts` works out the overrides and patches of every enabled plugin, checks them
-against upstream, and writes them to `content/scripts/plugins/_generated/build.json`, which is
-committed with the other generated files. The packer reads only that file, through two seams
-(`tools/pack/script/Compiler.ts` and `tools/pack/config/Configs.ts`), so the packer never needs to
-know what a plugin is. Disabling a plugin and re-syncing removes its overrides and patches.
+`SyncPluginPacks.ts` works out the overrides, patches and interface overrides of every enabled
+plugin, checks them against upstream, and writes them to
+`content/scripts/plugins/_generated/build.json`, which is committed with the other generated
+files. The packer reads only that file, through its seams (`tools/pack/script/Compiler.ts`,
+`tools/pack/config/Configs.ts` and `tools/pack/interface/Interfaces.ts`), so the packer never needs
+to know what a plugin is. Disabling a plugin and re-syncing removes its overrides and patches.
 
 `SyncPluginPacks.ts --check` and `VerifyPluginPacks.ts` fail when `build.json` is out of date or
 any override or patch no longer matches upstream. The packer re-checks each override's hash as it
@@ -564,14 +624,46 @@ header lists what a hat needs:
   outward;
 - colours in a model are 16-bit HSL, unlike a config's `recol`, which is 15-bit RGB.
 
+## Plugin sprites
+
+**Since 1.4.** A plugin's sprites are `.png` files in `content/sprites/plugins/<plugin>/`, with a
+`meta/<sprite>.opt` beside them for a sheet of tiles. The `.opt` holds the tile size in the same
+`WxH` form as upstream's `content/sprites/meta/*.opt`; `30x30` cuts a 120x120 sheet into sixteen
+frames, as `prayeron` is cut. A plugin published on its own carries them in its `sprites/` folder,
+`meta/` included, and `Install.ts` moves them into place, as it moves `models/`.
+
+```
+content/sprites/plugins/necromancy/plugin_necromancy_on.png
+content/sprites/plugins/necromancy/meta/plugin_necromancy_on.opt
+```
+
+The manifest names each one:
+
+```json
+"sprites": [{ "sprite": "plugin_necromancy_on" }, { "sprite": "plugin_necromancy_off" }]
+```
+
+- **Names are global.** The client asks the media archive for a sprite by name and frame
+  (`graphic=plugin_necromancy_on,2` in a `.if`), so every plugin sprite takes a `plugin_<plugin>_`
+  prefix. Nothing in the client changes for a new name.
+- **Verification fails** on a declared sprite with no file, a file nobody declared, a name without
+  the prefix, a name that repeats any other sprite, upstream's or a plugin's, and an `.opt` with no
+  sprite or no tile size.
+- **Sprites have no ids**, so `plugin.pack` needs nothing for them.
+- **How it packs.** The media packer walks all of `content/sprites`. A seam in
+  `tools/pack/sprite/Images.ts` reads each sprite and its `.opt` from the folder the walk found it
+  in, never mistakes a `meta/` file for a sprite, and stops if two files share a name.
+- A disabled plugin's sprites stay in the cache, as its configs do.
+
 ## Seams
 
 A seam is a line in an upstream file that calls into the plugin layer. Every one is marked
-`// @plugin-hook` and listed in `tools/plugins/VerifySeams.ts`, which CI runs. API 1.3 has eleven
-seams: three in the engine (`onIdleTimer`, `onLogin`, `onCycle`), four in the packer (script
+`// @plugin-hook` and listed in `tools/plugins/VerifySeams.ts`, which CI runs. API 1.4 has thirteen
+seams: three in the engine (`onIdleTimer`, `onLogin`, `onCycle`), six in the packer (script
 overrides in `Compiler.ts`, config patches in `Configs.ts`, map patches and plugin squares in
-`Maps.ts` and `VersionList.ts`), and four in content (the `login`,
-`logout` and `npc_death` dispatchers, plus the plugin check in the content workflow).
+`Maps.ts` and `VersionList.ts`, interface overrides and plugin interface ids in `Interfaces.ts`,
+plugin sprites in `Images.ts`), and four in content (the `login`, `logout` and `npc_death`
+dispatchers, plus the plugin check in the content workflow).
 
 `onWorldReady` and declared spawns need no seam of their own, because both run from the first
 `onCycle`.
@@ -582,7 +674,8 @@ permanent cost the plugin layer puts on every upstream merge.
 ## Testing a plugin
 
 - `npx tsx --test "tools/plugins/**/*.test.ts"` runs the tooling and API unit tests.
-- `npx tsx tools/plugins/VerifyPluginPacks.ts` checks manifests, ids, spawns and settings.
+- `npx tsx tools/plugins/VerifyPluginPacks.ts` checks manifests, ids, spawns, settings, sprites
+  and interface overrides.
 - The `testkit` plugin's debug commands drive a plugin from a bot or by hand: `::~npchurt <npc>
   <amount>` damages the nearest npc as if you had hit it, so its own phase and death scripts run.
   `::~heal` restores hitpoints and prayer.

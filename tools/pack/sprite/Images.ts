@@ -7,6 +7,7 @@ import Packet from '#/io/Packet.js';
 import { BinReader, BinWriter } from '#tools/pack/core/Bin.js';
 import { buildJag, JagEntry } from '#tools/pack/core/Jag.js';
 import { Build } from '#tools/pack/core/Packer.js';
+import { mediaSprites } from '#tools/plugins/Sprites.js'; // @plugin-hook
 
 type Image = { bitmap: Bitmap };
 export type Converted = { index: Uint8Array; data: Uint8Array };
@@ -342,7 +343,7 @@ export async function packMedia(b: Build): Promise<void> {
         return;
     }
 
-    const remaining = new Map(sprites.map(file => [path.basename(file, path.extname(file)), file]));
+    const remaining = mediaSprites(sprites); // @plugin-hook: plugin sprites in sprites/plugins/<plugin>/, their .opt in its meta/ (API 1.4)
     const pieces = await backPieces(b);
     const entries: [string, Converted | Uint8Array][] = [];
 
@@ -351,12 +352,12 @@ export async function packMedia(b: Build): Promise<void> {
         if (piece) {
             entries.push([`${name}.dat`, piece]);
         } else if (remaining.has(name)) {
-            entries.push([`${name}.dat`, await image(b, 'sprites', name)]);
+            entries.push([`${name}.dat`, await image(b, path.dirname(remaining.get(name)!), name)]); // @plugin-hook: read from where the walk found it
             remaining.delete(name);
         }
     }
-    for (const name of remaining.keys()) {
-        entries.push([`${name}.dat`, await image(b, 'sprites', name)]);
+    for (const [name, file] of remaining) {
+        entries.push([`${name}.dat`, await image(b, path.dirname(file), name)]); // @plugin-hook: read from where the walk found it
     }
 
     writeClient(b, 4, 'media', spriteJag(entries, false, b, 'media'), -1710005394);

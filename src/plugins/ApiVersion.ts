@@ -9,7 +9,7 @@
  *
  * See PLUGIN_API.md for what each hook guarantees.
  */
-export const PLUGIN_API_VERSION = '1.3.0';
+export const PLUGIN_API_VERSION = '1.4.0';
 
 /** RuneScript hooks: core content calls `~plugin_<hook>`, plugins define `[proc,<plugin>_<hook>]`. */
 export const CONTENT_HOOKS = ['login', 'logout', 'npc_death'] as const;

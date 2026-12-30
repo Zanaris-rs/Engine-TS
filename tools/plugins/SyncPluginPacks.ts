@@ -6,7 +6,7 @@ import { makeBuildPlan, packResolver, PLAN_FILE, serializePlan } from '#tools/pl
 import { readManifest } from '#tools/plugins/Manifest.js';
 
 import { pluginStates, write as generateContent } from '#tools/plugins/GenerateContent.js';
-import { listPlugins, findDrift, headroom, packPath, readFragments, readLock, resolve, upstreamRef, writeLock } from '#tools/plugins/PluginPacks.js';
+import { listPlugins, findDrift, headroom, readFragments, readLock, resolve, upstreamRef, writeLock } from '#tools/plugins/PluginPacks.js';
 
 const check = process.argv.includes('--check');
 const plugins = listPlugins();
@@ -50,7 +50,7 @@ if (!check) {
     }
 }
 
-// API 1.1 and 1.3: script overrides, config patches, map patches and plugin squares, checked against upstream and written for the packer
+// API 1.1, 1.3 and 1.4: script overrides, config patches, map patches, plugin squares and interface overrides, checked against upstream and written for the packer
 {
     const contentDir = path.resolve(Environment.build.srcDir);
     const enabled = new Set(
@@ -58,18 +58,23 @@ if (!check) {
             .filter(s => s.enabled)
             .map(s => s.name)
     );
-    const inputs = plugins.filter(name => enabled.has(name)).map(name => ({ name, dir: path.join(contentDir, 'scripts', 'plugins', name), overrides: readManifest(name)?.overrides ?? {} }));
+    const inputs = plugins
+        .filter(name => enabled.has(name))
+        .map(name => {
+            const manifest = readManifest(name);
+            return { name, dir: path.join(contentDir, 'scripts', 'plugins', name), overrides: manifest?.overrides ?? {}, interfaces: manifest?.interfaces ?? {} };
+        });
     const { plan, problems } = makeBuildPlan(contentDir, inputs, packResolver(contentDir, entries));
 
     for (const problem of problems) {
         console.error(`PLAN   ${problem}`);
     }
     if (problems.length > 0) {
-        console.error('\nA plugin override, config patch or map patch no longer matches upstream. Nothing was written.');
+        console.error('\nA plugin override, config patch, map patch or interface override no longer matches upstream. Nothing was written.');
         process.exit(1);
     }
 
-    const planSummary = `${plan.overrides.length} override(s), ${plan.patches.length} config patch(es), ${plan.maps.length} map patch(es), ${plan.squares.length} plugin square(s)`;
+    const planSummary = `${plan.overrides.length} override(s), ${plan.patches.length} config patch(es), ${plan.maps.length} map patch(es), ${plan.squares.length} plugin square(s), ${plan.interfaces.length} interface override(s)`;
     const file = path.join(contentDir, PLAN_FILE);
     const expected = serializePlan(plan);
     const actual = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
@@ -82,7 +87,7 @@ if (!check) {
             fs.writeFileSync(file, expected);
             console.log(`wrote  ${PLAN_FILE} (${planSummary})`);
         }
-    } else if (plan.overrides.length + plan.patches.length + plan.maps.length + plan.squares.length > 0) {
+    } else if (plan.overrides.length + plan.patches.length + plan.maps.length + plan.squares.length + plan.interfaces.length > 0) {
         console.log(`plan   ${planSummary}, all current`);
     }
 }
@@ -94,17 +99,17 @@ if (drift.length === 0) {
     process.exit();
 }
 
-for (const { type, expected, actual } of drift) {
+for (const { label, file, expected, actual } of drift) {
     const before = actual.length === 0 ? 0 : actual.trimEnd().split('\n').length;
     const after = expected.trimEnd().split('\n').length;
 
     if (check) {
-        console.error(`DRIFT  ${type}.pack (${before} -> ${after} lines)`);
+        console.error(`DRIFT  ${label} (${before} -> ${after} lines)`);
         continue;
     }
 
-    fs.writeFileSync(packPath(type), expected);
-    console.log(`wrote  ${type}.pack (${before} -> ${after} lines)`);
+    fs.writeFileSync(file, expected);
+    console.log(`wrote  ${label} (${before} -> ${after} lines)`);
 }
 
 if (check) {

@@ -11,6 +11,7 @@ import { makeBuildPlan, packResolver, PLAN_FILE, serializePlan } from '#tools/pl
 import { parseCoordLiteral } from '#/plugins/Coord.js';
 import { pluginStates } from '#tools/plugins/GenerateContent.js';
 import { validateManifests } from '#tools/plugins/Manifest.js';
+import { checkSprites } from '#tools/plugins/Sprites.js';
 import { PluginEntry, findDrift, headroom, listPlugins, modelsRoot, packPath, readFragments, readLock, resolve, upstreamRef } from '#tools/plugins/PluginPacks.js';
 
 let failed = false;
@@ -100,10 +101,12 @@ for (const [name, manifest] of manifests) {
 // API 1.1: overrides and config patches still match upstream
 {
     const contentDir = path.resolve(Environment.build.srcDir);
-    const inputs = [...manifests.entries()].filter(([name]) => states.get(name)).map(([name, manifest]) => ({ name, dir: path.join(contentDir, 'scripts', 'plugins', name), overrides: manifest.overrides ?? {} }));
+    const inputs = [...manifests.entries()]
+        .filter(([name]) => states.get(name))
+        .map(([name, manifest]) => ({ name, dir: path.join(contentDir, 'scripts', 'plugins', name), overrides: manifest.overrides ?? {}, interfaces: manifest.interfaces ?? {} }));
     const { plan, problems: planProblems } = makeBuildPlan(contentDir, inputs, packResolver(contentDir, entries));
     for (const problem of planProblems) {
-        fail(problem, 'see "Script overrides", "Config patches" and "Map patches" in PLUGIN_API.md');
+        fail(problem, 'see "Script overrides", "Config patches", "Map patches" and "Interface overrides" in PLUGIN_API.md');
     }
     const planFile = path.join(contentDir, PLAN_FILE);
     if (planProblems.length === 0 && (fs.existsSync(planFile) ? fs.readFileSync(planFile, 'utf8') : '') !== serializePlan(plan)) {
@@ -113,6 +116,23 @@ for (const [name, manifest] of manifests) {
     }
     if (planProblems.length === 0 && plan.maps.length + plan.squares.length > 0) {
         ok(`${plan.maps.length} map patch(es) apply to upstream, ${plan.squares.length} plugin square(s) clear of upstream's map`);
+    }
+    if (planProblems.length === 0 && plan.interfaces.length > 0) {
+        ok(`${plan.interfaces.length} interface override(s) match upstream`);
+    }
+}
+
+// API 1.4: every plugin sprite is declared, prefixed, present and named uniquely
+{
+    const contentDir = path.resolve(Environment.build.srcDir);
+    const declared = new Map([...manifests.entries()].map(([name, manifest]) => [name, (Array.isArray(manifest.sprites) ? manifest.sprites : []).map(s => s?.sprite).filter((s): s is string => typeof s === 'string')]));
+    const spriteProblems = checkSprites(contentDir, declared);
+    for (const problem of spriteProblems) {
+        fail(problem, 'see "Plugin sprites" in PLUGIN_API.md');
+    }
+    const count = [...declared.values()].reduce((n, list) => n + list.length, 0);
+    if (spriteProblems.length === 0 && count > 0) {
+        ok(`${count} plugin sprite(s) declared, present and uniquely named`);
     }
 }
 for (const problem of [...pluginStates().values()].flatMap(s => s.problems)) {
@@ -127,7 +147,11 @@ for (const entry of entries) {
     if (entry.id < base) {
         fail(`${entry.type} ${entry.id} (${entry.name}) is below the plugin base ${base}`, `${where(entry)} - ids below the base belong to upstream`);
     } else if (entry.id >= ceiling) {
-        const why = entry.type === 'npc' ? 'npc ids are 11 bits and mask silently above 2047' : 'the packer index buffer holds 50,000 entries';
+        const reasons: Partial<Record<string, string>> = {
+            npc: 'npc ids are 11 bits and mask silently above 2047',
+            interface: 'the client reads interface ids as u16, with 65535 a marker and overlayers written as id + 0x100'
+        };
+        const why = reasons[entry.type] ?? 'the packer index buffer holds 50,000 entries';
         fail(`${entry.type} ${entry.id} (${entry.name}) is at or above the ceiling ${ceiling}`, `${where(entry)} - ${why}`);
     }
 }
@@ -146,11 +170,13 @@ for (const entry of entries) {
     }
     seenId.set(idKey, entry);
 
-    const previousName = seenName.get(entry.name);
+    // interface names are their own namespace (components carry a colon), so they only clash with each other
+    const nameKey = entry.type === 'interface' ? `interface:${entry.name}` : entry.name;
+    const previousName = seenName.get(nameKey);
     if (previousName) {
         fail(`name "${entry.name}" declared twice`, `${where(previousName)} and ${where(entry)}`);
     }
-    seenName.set(entry.name, entry);
+    seenName.set(nameKey, entry);
 }
 
 // 4: a declared name must not already exist upstream - IdPack.register silently rebinds a
@@ -171,7 +197,7 @@ for (const type of PLUGIN_PACK_TYPES) {
 // 5: content/pack matches what the fragments describe
 const drift = findDrift(entries);
 if (drift.length > 0) {
-    fail(`content/pack is stale for: ${drift.map(d => d.type).join(', ')}`, 'run: npx tsx tools/plugins/SyncPluginPacks.ts');
+    fail(`content/pack is stale for: ${drift.map(d => d.label).join(', ')}`, 'run: npx tsx tools/plugins/SyncPluginPacks.ts');
 } else {
     ok('content/pack matches the plugin fragments');
 }

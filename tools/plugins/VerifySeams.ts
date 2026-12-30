@@ -42,6 +42,18 @@ const SEAM_MANIFEST: { file: string; markers: number; hint: string }[] = [
         hint: 'import from BuildPlan; compute changedPluginSquares before the square loop; `pluginSquareFile(b.src, xz) ?? maps/m${xz}.jm2` as the file; skip only when neither it nor pluginSquares changed; wrap b.readText(file) in patchMapText; store fp/plugin-maps at the end'
     },
     {
+        // interface seams (API 1.4): interface overrides and plugin interface ids
+        file: 'tools/pack/interface/Interfaces.ts',
+        markers: 5,
+        hint: "import interfaceFiles + pluginInterfaceIds from BuildPlan; wrap b.files('scripts', '.if') in interfaceFiles(b.src, ...) in declareInterfaces and packInterfaces; skip id allocation for plugin files with pluginInterfaceIds; drop u/if/ units for files no longer in the list"
+    },
+    {
+        // sprite seam (API 1.4): plugin sprites in sprites/plugins/<plugin>/
+        file: 'tools/pack/sprite/Images.ts',
+        markers: 4,
+        hint: "import mediaSprites from Sprites; build packMedia's name -> file map with mediaSprites(sprites); read each sprite with image(b, path.dirname(file), name)"
+    },
+    {
         file: 'tools/pack/media/VersionList.ts',
         markers: 1,
         hint: 'the map_index region loop runs mapX to 256, not 100, so squares from x 100 reach the client'

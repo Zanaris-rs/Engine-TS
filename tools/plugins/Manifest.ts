@@ -68,6 +68,17 @@ export type Manifest = {
      * checks their labels as it does a relabelled import. Since API 1.3.
      */
     models?: { model: string; rig?: string }[];
+    /**
+     * Sprites the plugin ships, in `sprites/plugins/<plugin>/`. Names are global in the client's
+     * media archive, so each takes a `plugin_<plugin>_` prefix. Since API 1.4.
+     */
+    sprites?: { sprite: string }[];
+    /**
+     * Upstream interfaces this plugin replaces, as `"<interface>": "<hash>"`. The plugin ships the
+     * replacement as `interfaces/<interface>.if`; the hash is of upstream's whole `.if` file, so a
+     * changed upstream interface stops the sync. Since API 1.4.
+     */
+    interfaces?: Record<string, string>;
 };
 
 export type Spawn =
@@ -236,6 +247,30 @@ export function validateManifests(enabled: (plugin: string) => boolean): { manif
             }
             if (!ok) {
                 problems.push({ plugin, message: '"overrides" must be an object of "[trigger,subject]": "<hash>"' });
+            }
+        }
+
+        if (manifest.sprites !== undefined && !Array.isArray(manifest.sprites)) {
+            problems.push({ plugin, message: '"sprites" must be a list of { "sprite": name }' });
+        }
+        for (const own of Array.isArray(manifest.sprites) ? manifest.sprites : []) {
+            if (typeof own?.sprite !== 'string' || own.sprite.length === 0) {
+                problems.push({ plugin, message: `sprites: ${JSON.stringify(own)} has no "sprite" name` });
+            }
+        }
+
+        if (manifest.interfaces !== undefined) {
+            const ok = typeof manifest.interfaces === 'object' && manifest.interfaces !== null && !Array.isArray(manifest.interfaces);
+            for (const [name, hash] of ok ? Object.entries(manifest.interfaces) : []) {
+                if (!/^[a-z0-9_]+$/.test(name)) {
+                    problems.push({ plugin, message: `interface override "${name}" is not an interface name like "prayer"` });
+                }
+                if (typeof hash !== 'string' || !/^[0-9a-f]{10}$/.test(hash)) {
+                    problems.push({ plugin, message: `interface override ${name}: "${String(hash)}" is not a 10-digit hash`, hint: `npx tsx tools/plugins/Overrides.ts hash --interface ${name}` });
+                }
+            }
+            if (!ok) {
+                problems.push({ plugin, message: '"interfaces" must be an object of "<interface>": "<hash>"' });
             }
         }
 

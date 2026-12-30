@@ -5,6 +5,7 @@ import IdPack from '#tools/pack/core/IdPack.js';
 import { applyPatches, ConfigPatch, readPluginPatches } from '#tools/plugins/ConfigPatches.js';
 import { applyMapPatches, MapPatch, parseSquare, pluginIdsInSquare, readPluginMaps, resolveSquareNames, Resolver, serializeSquare, touched } from '#tools/plugins/MapPatches.js';
 import { blankScripts, hashScript, pluginScriptHeaders, splitScripts, upstreamScripts } from '#tools/plugins/Overrides.js';
+import { hashInterface, upstreamInterfaces } from '#tools/plugins/PluginInterfaces.js';
 
 /**
  * The build plan: what the packer must do differently because of plugins (API 1.1).
@@ -18,11 +19,16 @@ export type PlannedOverride = { plugin: string; header: string; file: string; ha
 export type PlannedPatch = ConfigPatch & { file: string };
 /** A plugin's own map square (API 1.3); `file` is content-relative. */
 export type PlannedSquare = { plugin: string; square: string; file: string };
-export type BuildPlan = { overrides: PlannedOverride[]; patches: PlannedPatch[]; maps: MapPatch[]; squares: PlannedSquare[] };
+/**
+ * An upstream interface a plugin replaces (API 1.4). `file` is upstream's `.if`, `replacement`
+ * the plugin's, both content-relative; `hash` is of upstream's file as the plugin last read it.
+ */
+export type PlannedInterface = { plugin: string; name: string; file: string; replacement: string; hash: string };
+export type BuildPlan = { overrides: PlannedOverride[]; patches: PlannedPatch[]; maps: MapPatch[]; squares: PlannedSquare[]; interfaces: PlannedInterface[] };
 
 export const PLAN_FILE = 'scripts/plugins/_generated/build.json';
 
-type PluginInput = { name: string; dir: string; overrides: Record<string, string> };
+type PluginInput = { name: string; dir: string; overrides: Record<string, string>; interfaces?: Record<string, string> };
 
 function walkExt(dir: string, ext: string, out: string[]): void {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -83,7 +89,7 @@ export function packResolver(contentDir: string, extra: { type: string; name: st
 /** Work out and check the plan. Returns problems rather than throwing, so the sync lists them all. */
 export function makeBuildPlan(contentDir: string, plugins: PluginInput[], resolve: Resolver = packResolver(contentDir)): { plan: BuildPlan; problems: string[] } {
     const problems: string[] = [];
-    const plan: BuildPlan = { overrides: [], patches: [], maps: [], squares: [] };
+    const plan: BuildPlan = { overrides: [], patches: [], maps: [], squares: [], interfaces: [] };
 
     const wantsOverrides = plugins.some(p => Object.keys(p.overrides).length > 0);
     const upstream = wantsOverrides ? upstreamScripts(contentDir) : new Map();
@@ -225,6 +231,54 @@ export function makeBuildPlan(contentDir: string, plugins: PluginInput[], resolv
         }
     }
 
+    // API 1.4: interface overrides, one owner each, pinned to upstream's file
+    const upstreamIfs = upstreamInterfaces(contentDir);
+    const interfaceOwner = new Map<string, string>();
+    for (const plugin of plugins) {
+        const declared = plugin.interfaces ?? {};
+        const shipped = new Map<string, string>();
+        if (fs.existsSync(plugin.dir)) {
+            const files: string[] = [];
+            walkExt(plugin.dir, '.if', files);
+            for (const full of files.sort()) {
+                shipped.set(path.basename(full, '.if'), path.relative(contentDir, full).split(path.sep).join('/'));
+            }
+        }
+
+        for (const [name, hash] of Object.entries(declared)) {
+            const file = upstreamIfs.get(name);
+            if (!file) {
+                problems.push(`${plugin.name}: overrides interface ${name}, which upstream does not have - a plugin's own interface needs no entry under "interfaces"`);
+                continue;
+            }
+            const actual = hashInterface(fs.readFileSync(path.join(contentDir, file), 'utf8'));
+            if (actual !== hash) {
+                problems.push(`${plugin.name}: upstream interface ${name} changed (${file}, hash ${actual}, the override was written against ${hash}) - re-read it, update interfaces/${name}.if, then the hash`);
+            }
+            const replacement = shipped.get(name);
+            if (!replacement) {
+                problems.push(`${plugin.name}: overrides interface ${name} but ships no interfaces/${name}.if`);
+            }
+            const other = interfaceOwner.get(name);
+            if (other) {
+                problems.push(`interface ${name} is overridden by both ${other} and ${plugin.name}`);
+            }
+            interfaceOwner.set(name, plugin.name);
+            if (replacement) {
+                plan.interfaces.push({ plugin: plugin.name, name, file, replacement, hash });
+            }
+        }
+
+        for (const [name, file] of shipped) {
+            const upstreamFile = upstreamIfs.get(name);
+            if (upstreamFile && !Object.hasOwn(declared, name)) {
+                problems.push(
+                    `${file}: replaces upstream's ${name} interface (${upstreamFile}) without declaring it - add "interfaces": { "${name}": "<hash>" } to plugin.json (npx tsx tools/plugins/Overrides.ts hash --interface ${name}), or give it a name of its own`
+                );
+            }
+        }
+    }
+
     return { plan, problems };
 }
 
@@ -234,7 +288,7 @@ export function serializePlan(plan: BuildPlan): string {
 
 // --- the packer's side ---------------------------------------------------------------------
 
-const EMPTY: BuildPlan = { overrides: [], patches: [], maps: [], squares: [] };
+const EMPTY: BuildPlan = { overrides: [], patches: [], maps: [], squares: [], interfaces: [] };
 
 function parsePlan(text: string): BuildPlan {
     return text ? { ...EMPTY, ...(JSON.parse(text) as Partial<BuildPlan>) } : EMPTY;
@@ -368,4 +422,77 @@ export function changedPluginSquares(src: string, previousText: string): string[
     const now = JSON.parse(text) as Pick<BuildPlan, 'maps' | 'squares'>;
     const all = [...previous.maps, ...now.maps, ...previous.squares, ...now.squares].map(p => p.square.substring(1));
     return [...new Set(all)];
+}
+
+// --- the interface packer's side (API 1.4) ----------------------------------------------------
+
+const PLUGIN_SCRIPTS = 'scripts/plugins/';
+
+/** Whether a content-relative `.if` file belongs to a plugin. */
+export function isPluginInterface(file: string): boolean {
+    return file.startsWith(PLUGIN_SCRIPTS);
+}
+
+/**
+ * For the interface packer: the `.if` files to pack, from every one found under `scripts/`.
+ *
+ * The packer keys interfaces by file name. Where a plugin replaces an upstream interface, the
+ * plugin's file is packed and upstream's left out. A plugin file named like an upstream
+ * interface but not in the plan (its plugin is disabled) is left out, so upstream's stands. A
+ * plugin's own new interface packs like any other. Throws if an overridden upstream file changed
+ * since the last sync, or if two files would pack under one name.
+ */
+export function interfaceFiles(src: string, files: string[]): string[] {
+    const { plan } = readBuildPlan(src);
+    const replaced = new Set(plan.interfaces.map(i => i.file));
+    const replacements = new Set(plan.interfaces.map(i => i.replacement));
+    const upstreamNames = new Set(files.filter(f => !isPluginInterface(f)).map(f => path.basename(f, '.if')));
+
+    for (const i of plan.interfaces) {
+        const full = path.join(src, i.file);
+        if (!fs.existsSync(full) || hashInterface(fs.readFileSync(full, 'utf8')) !== i.hash) {
+            throw new Error(`${i.plugin}: upstream interface ${i.name} (${i.file}) changed since the plugin sync. Run: npx tsx tools/plugins/SyncPluginPacks.ts`);
+        }
+        if (!files.includes(i.replacement)) {
+            throw new Error(`${i.plugin}: ${i.replacement} replaces upstream's ${i.name} but is missing. Run: npx tsx tools/plugins/SyncPluginPacks.ts`);
+        }
+    }
+
+    const out = files.filter(file => {
+        if (replaced.has(file)) {
+            return false;
+        }
+        if (!isPluginInterface(file) || replacements.has(file)) {
+            return true;
+        }
+        return !upstreamNames.has(path.basename(file, '.if'));
+    });
+
+    const byName = new Map<string, string>();
+    for (const file of out) {
+        const name = path.basename(file, '.if');
+        const other = byName.get(name);
+        if (other) {
+            throw new Error(`interface ${name} is defined by both ${other} and ${file}`);
+        }
+        byName.set(name, file);
+    }
+    return out;
+}
+
+/**
+ * For the interface packer's id step: a plugin's interface ids are allocated by the sync from
+ * the plugin range, never densely by the packer, which would hand out ids upstream will want
+ * next. Returns false for an upstream file. For a plugin file, throws if any id is missing.
+ */
+export function pluginInterfaceIds(file: string, inter: string, coms: string[], has: (name: string) => boolean): boolean {
+    if (!isPluginInterface(file)) {
+        return false;
+    }
+    for (const name of [inter, ...coms.map(com => `${inter}:${com}`)]) {
+        if (!has(name)) {
+            throw new Error(`${file}: ${name} has no interface id. Run: npx tsx tools/plugins/SyncPluginPacks.ts`);
+        }
+    }
+    return true;
 }

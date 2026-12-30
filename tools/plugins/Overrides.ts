@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
+import { hashInterface, upstreamInterfaces } from '#tools/plugins/PluginInterfaces.js';
+
 /**
  * Script overrides (API 1.1): a plugin replaces one upstream RuneScript script, named by its
  * header, and defines its own version in its own files.
@@ -132,15 +134,39 @@ export function blankScripts(file: string, text: string, headers: Set<string>): 
 
 // npx tsx tools/plugins/Overrides.ts hash "[label,cut_tree]"   - print the hash to put in plugin.json
 // npx tsx tools/plugins/Overrides.ts show "[label,cut_tree]"   - print upstream's script and where it lives
+// npx tsx tools/plugins/Overrides.ts hash --interface prayer   - the same for an upstream interface (API 1.4)
+// npx tsx tools/plugins/Overrides.ts show --interface prayer
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
     const { default: Environment } = await import('#/util/Environment.js');
-    const [command, header] = process.argv.slice(2);
-    const block = header ? upstreamScripts(path.resolve(Environment.build.srcDir)).get(header.toLowerCase()) : undefined;
+    const contentDir = path.resolve(Environment.build.srcDir);
+    const args = process.argv.slice(2);
+    const command = args[0];
+    const isInterface = args[1] === '--interface';
+    const subject = isInterface ? args[2] : args[1];
 
-    if ((command !== 'hash' && command !== 'show') || !header) {
-        console.error('usage: Overrides.ts hash|show "[trigger,subject]"');
+    if ((command !== 'hash' && command !== 'show') || !subject) {
+        console.error('usage: Overrides.ts hash|show "[trigger,subject]"\n       Overrides.ts hash|show --interface <name>');
         process.exit(1);
     }
+
+    if (isInterface) {
+        const name = subject.replace(/\.if$/, '').toLowerCase();
+        const file = upstreamInterfaces(contentDir).get(name);
+        if (!file) {
+            console.error(`no upstream interface ${name}`);
+            process.exit(1);
+        }
+        const text = fs.readFileSync(path.join(contentDir, file), 'utf8');
+        if (command === 'hash') {
+            console.log(`"${name}": "${hashInterface(text)}"`);
+        } else {
+            console.log(`// ${file}  hash ${hashInterface(text)}\n${text.trimEnd()}`);
+        }
+        process.exit(0);
+    }
+
+    const header = subject;
+    const block = upstreamScripts(contentDir).get(header.toLowerCase());
     if (!block) {
         console.error(`no upstream script ${header}`);
         process.exit(1);
