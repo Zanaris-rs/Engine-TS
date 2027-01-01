@@ -5,8 +5,9 @@ import path from 'path';
 
 import Environment from '#/util/Environment.js';
 import { Manifest } from '#tools/plugins/Manifest.js';
-import { modelsRoot, pluginsRoot } from '#tools/plugins/PluginPacks.js';
+import { modelsRoot, pluginsRoot, spritesRoot } from '#tools/plugins/PluginPacks.js';
 import { importModel, reportImport } from '#tools/plugins/import/ImportModel.js';
+import { isRig } from '#tools/plugins/import/RigMap.js';
 
 /**
  * Install plugins from a repository or a local directory.
@@ -18,9 +19,12 @@ import { importModel, reportImport } from '#tools/plugins/import/ImportModel.js'
  * which is lstat-based, so a symlinked plugin directory is silently skipped and the plugin simply
  * does not exist - with no error anywhere.
  *
- * Models are not expected in the repository. A plugin declares where its assets come from and
+ * A model taken from the game is not shipped: a plugin declares where its assets come from and
  * they are imported from this server's own content checkout, so nothing extracted is
- * redistributed.
+ * redistributed. A model the plugin's authors made themselves ships in the plugin's `models/`
+ * folder, and is moved from there to content/models/plugins/<name>/, where the packer looks.
+ * Its sprites (API 1.4) ship in its `sprites/` folder, `meta/` included, and move to
+ * content/sprites/plugins/<name>/.
  */
 function arg(name: string): string | undefined {
     const i = process.argv.indexOf(`--${name}`);
@@ -96,6 +100,34 @@ for (const dir of candidates) {
     const target = path.join(pluginsRoot(), name);
     fs.rmSync(target, { recursive: true, force: true });
     fs.cpSync(dir, target, { recursive: true });
+    const ownModels = path.join(target, 'models');
+    if (fs.existsSync(ownModels)) {
+        // the packer only finds models under content/models, and its script walk would trip over them here
+        const models = path.join(modelsRoot(), name);
+        fs.mkdirSync(models, { recursive: true });
+        for (const file of fs.readdirSync(ownModels).filter(f => f.endsWith('.ob2'))) {
+            fs.copyFileSync(path.join(ownModels, file), path.join(models, file));
+        }
+        fs.rmSync(ownModels, { recursive: true });
+    }
+    const ownSprites = path.join(target, 'sprites');
+    if (fs.existsSync(ownSprites)) {
+        // the media packer reads sprites only from under content/sprites
+        const sprites = path.join(spritesRoot(), name);
+        fs.rmSync(sprites, { recursive: true, force: true });
+        fs.mkdirSync(path.join(sprites, 'meta'), { recursive: true });
+        for (const file of fs.readdirSync(ownSprites).filter(f => f.endsWith('.png'))) {
+            fs.copyFileSync(path.join(ownSprites, file), path.join(sprites, file));
+        }
+        const meta = path.join(ownSprites, 'meta');
+        for (const file of fs.existsSync(meta) ? fs.readdirSync(meta).filter(f => f.endsWith('.opt')) : []) {
+            fs.copyFileSync(path.join(meta, file), path.join(sprites, 'meta', file));
+        }
+        if (fs.readdirSync(path.join(sprites, 'meta')).length === 0) {
+            fs.rmdirSync(path.join(sprites, 'meta'));
+        }
+        fs.rmSync(ownSprites, { recursive: true });
+    }
     console.log(`installed ${name} ${manifest.version}`);
     installed++;
 
@@ -105,7 +137,10 @@ for (const dir of candidates) {
 
     for (const asset of manifest.assets ?? []) {
         try {
-            reportImport(importModel(name, asset.from, asset.model, asset.as));
+            if (asset.rig !== undefined && !isRig(asset.rig)) {
+                throw new Error(`unknown rig "${asset.rig}"`);
+            }
+            reportImport(importModel(name, asset.from, asset.model, asset.as, asset.rig));
         } catch (err) {
             console.error(`  could not fetch ${asset.as}: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -121,7 +156,7 @@ if (installed === 0) {
 }
 
 console.log(`\n${installed} plugin(s) installed into ${path.relative(process.cwd(), pluginsRoot())}`);
-console.log(`models under ${path.relative(process.cwd(), modelsRoot())}`);
+console.log(`models under ${path.relative(process.cwd(), modelsRoot())}, sprites under ${path.relative(process.cwd(), spritesRoot())}`);
 console.log('\nnext:');
 console.log('  npx tsx tools/plugins/SyncPluginPacks.ts');
 console.log('  npx tsx tools/plugins/VerifyPluginPacks.ts');

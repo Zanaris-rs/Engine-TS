@@ -4,10 +4,15 @@ import path from 'path';
 import Environment from '#/util/Environment.js';
 import IdPack from '#tools/pack/core/IdPack.js';
 import { PLUGIN_ID_BASE, PLUGIN_ID_CEILING, PLUGIN_PACK_TYPES } from '#tools/plugins/PluginIds.js';
-import { readOb2 } from '#tools/plugins/Ob2.js';
+import { decodeOb2, readOb2 } from '#tools/plugins/Ob2.js';
+import { Rig, rigLabels } from '#tools/plugins/import/RigMap.js';
+import { upstreamLocAt } from '#tools/plugins/UpstreamMap.js';
+import { makeBuildPlan, packResolver, PLAN_FILE, serializePlan } from '#tools/plugins/BuildPlan.js';
+import { parseCoordLiteral } from '#/plugins/Coord.js';
 import { pluginStates } from '#tools/plugins/GenerateContent.js';
 import { validateManifests } from '#tools/plugins/Manifest.js';
-import { PluginEntry, findDrift, headroom, listPlugins, modelsRoot, readFragments, readLock, resolve, upstreamRef } from '#tools/plugins/PluginPacks.js';
+import { checkSprites } from '#tools/plugins/Sprites.js';
+import { PluginEntry, findDrift, headroom, listPlugins, modelsRoot, packPath, readFragments, readLock, resolve, upstreamRef } from '#tools/plugins/PluginPacks.js';
 
 let failed = false;
 let warnings = 0;
@@ -64,6 +69,76 @@ for (const [name, manifest] of manifests) {
     }
 }
 
+// declared spawns name an npc or loc that exists, here or upstream; a loc never lands on a
+// tile where the upstream map already has one
+const packNames = (type: 'npc' | 'loc') =>
+    new Set(
+        fs
+            .readFileSync(packPath(type), 'utf8')
+            .split('\n')
+            .map(line => line.split('=')[1]?.trim())
+            .filter(Boolean)
+    );
+const npcNames = packNames('npc');
+const locNames = packNames('loc');
+for (const [name, manifest] of manifests) {
+    for (const spawn of (Array.isArray(manifest.spawns) ? manifest.spawns : []) as Record<string, unknown>[]) {
+        if (typeof spawn?.npc === 'string' && !npcNames.has(spawn.npc)) {
+            fail(`${name}: spawns "${spawn.npc}", which is not an npc`, 'declare it in plugin.pack and give it a .npc config, or use an existing npc name');
+        }
+        if (typeof spawn?.loc === 'string') {
+            if (!locNames.has(spawn.loc)) {
+                fail(`${name}: spawns "${spawn.loc}", which is not a loc`, 'declare it in plugin.pack and give it a .loc config, or use an existing loc name');
+            }
+            const coord = typeof spawn.coord === 'string' ? parseCoordLiteral(spawn.coord) : null;
+            const clash = coord ? upstreamLocAt(coord.level, coord.x, coord.z) : null;
+            if (clash) {
+                fail(`${name}: loc spawn ${spawn.loc} at ${spawn.coord} lands on an upstream loc (${clash})`, 'move it to an empty tile');
+            }
+        }
+    }
+}
+// API 1.1: overrides and config patches still match upstream
+{
+    const contentDir = path.resolve(Environment.build.srcDir);
+    const inputs = [...manifests.entries()]
+        .filter(([name]) => states.get(name))
+        .map(([name, manifest]) => ({ name, dir: path.join(contentDir, 'scripts', 'plugins', name), overrides: manifest.overrides ?? {}, interfaces: manifest.interfaces ?? {} }));
+    const { plan, problems: planProblems } = makeBuildPlan(contentDir, inputs, packResolver(contentDir, entries));
+    for (const problem of planProblems) {
+        fail(problem, 'see "Script overrides", "Config patches", "Map patches" and "Interface overrides" in PLUGIN_API.md');
+    }
+    const planFile = path.join(contentDir, PLAN_FILE);
+    if (planProblems.length === 0 && (fs.existsSync(planFile) ? fs.readFileSync(planFile, 'utf8') : '') !== serializePlan(plan)) {
+        fail(`${PLAN_FILE} is out of date`, 'run: npx tsx tools/plugins/SyncPluginPacks.ts');
+    } else if (planProblems.length === 0 && plan.overrides.length + plan.patches.length > 0) {
+        ok(`${plan.overrides.length} script override(s) and ${plan.patches.length} config patch(es) match upstream`);
+    }
+    if (planProblems.length === 0 && plan.maps.length + plan.squares.length > 0) {
+        ok(`${plan.maps.length} map patch(es) apply to upstream, ${plan.squares.length} plugin square(s) clear of upstream's map`);
+    }
+    if (planProblems.length === 0 && plan.interfaces.length > 0) {
+        ok(`${plan.interfaces.length} interface override(s) match upstream`);
+    }
+}
+
+// API 1.4: every plugin sprite is declared, prefixed, present and named uniquely
+{
+    const contentDir = path.resolve(Environment.build.srcDir);
+    const declared = new Map([...manifests.entries()].map(([name, manifest]) => [name, (Array.isArray(manifest.sprites) ? manifest.sprites : []).map(s => s?.sprite).filter((s): s is string => typeof s === 'string')]));
+    const spriteProblems = checkSprites(contentDir, declared);
+    for (const problem of spriteProblems) {
+        fail(problem, 'see "Plugin sprites" in PLUGIN_API.md');
+    }
+    const count = [...declared.values()].reduce((n, list) => n + list.length, 0);
+    if (spriteProblems.length === 0 && count > 0) {
+        ok(`${count} plugin sprite(s) declared, present and uniquely named`);
+    }
+}
+for (const problem of [...pluginStates().values()].flatMap(s => s.problems)) {
+    console.warn(`WARN  ${problem}`);
+}
+
 // 1 + 2: every declared id sits inside its type's reserved window
 for (const entry of entries) {
     const base = PLUGIN_ID_BASE[entry.type];
@@ -72,7 +147,11 @@ for (const entry of entries) {
     if (entry.id < base) {
         fail(`${entry.type} ${entry.id} (${entry.name}) is below the plugin base ${base}`, `${where(entry)} - ids below the base belong to upstream`);
     } else if (entry.id >= ceiling) {
-        const why = entry.type === 'npc' ? 'npc ids are 11 bits and mask silently above 2047' : 'the packer index buffer holds 50,000 entries';
+        const reasons: Partial<Record<string, string>> = {
+            npc: 'npc ids are 11 bits and mask silently above 2047',
+            interface: 'the client reads interface ids as u16, with 65535 a marker and overlayers written as id + 0x100'
+        };
+        const why = reasons[entry.type] ?? 'the packer index buffer holds 50,000 entries';
         fail(`${entry.type} ${entry.id} (${entry.name}) is at or above the ceiling ${ceiling}`, `${where(entry)} - ${why}`);
     }
 }
@@ -91,11 +170,13 @@ for (const entry of entries) {
     }
     seenId.set(idKey, entry);
 
-    const previousName = seenName.get(entry.name);
+    // interface names are their own namespace (components carry a colon), so they only clash with each other
+    const nameKey = entry.type === 'interface' ? `interface:${entry.name}` : entry.name;
+    const previousName = seenName.get(nameKey);
     if (previousName) {
         fail(`name "${entry.name}" declared twice`, `${where(previousName)} and ${where(entry)}`);
     }
-    seenName.set(entry.name, entry);
+    seenName.set(nameKey, entry);
 }
 
 // 4: a declared name must not already exist upstream - IdPack.register silently rebinds a
@@ -116,13 +197,27 @@ for (const type of PLUGIN_PACK_TYPES) {
 // 5: content/pack matches what the fragments describe
 const drift = findDrift(entries);
 if (drift.length > 0) {
-    fail(`content/pack is stale for: ${drift.map(d => d.type).join(', ')}`, 'run: npx tsx tools/plugins/SyncPluginPacks.ts');
+    fail(`content/pack is stale for: ${drift.map(d => d.label).join(', ')}`, 'run: npx tsx tools/plugins/SyncPluginPacks.ts');
 } else {
     ok('content/pack matches the plugin fragments');
 }
 
 // 6: every declared model has a file, and every plugin model file is declared
 const declaredModels = new Map<string, PluginEntry>();
+const declaredRig = (entry: PluginEntry): Rig | undefined => {
+    const manifest = manifests.get(entry.plugin);
+    return (manifest?.assets?.find(a => a.as === entry.name)?.rig ?? manifest?.models?.find(m => m.model === entry.name)?.rig) as Rig | undefined;
+};
+const rigLabelCache = new Map<Rig, ReturnType<typeof rigLabels>>();
+const rigLabelsFor = (rig: Rig) => {
+    let labels = rigLabelCache.get(rig);
+    if (!labels) {
+        labels = rigLabels(rig);
+        rigLabelCache.set(rig, labels);
+    }
+    return labels;
+};
+let relabelledModels = 0;
 for (const entry of entries.filter(e => e.type === 'model')) {
     declaredModels.set(entry.name, entry);
 
@@ -136,6 +231,20 @@ for (const entry of entries.filter(e => e.type === 'model')) {
 
     if (!model.wellFormed) {
         fail(`model "${entry.name}.ob2" does not parse as an .ob2`, `body is ${model.actualLength} bytes, header describes ${model.expectedLength}`);
+    } else if (model.rigged && declaredRig(entry) !== undefined) {
+        // translated on import: every label must be one this revision's own rig uses
+        const rig = declaredRig(entry)!;
+        const known = rigLabelsFor(rig);
+        const m = decodeOb2(fs.readFileSync(file));
+        const strays = [...new Set([...(m.vertexLabels ?? [])].filter(l => !known.vertex.has(l)).concat([...(m.faceLabels ?? [])].filter(l => !known.face.has(l))))];
+        if (strays.length > 0) {
+            warn(
+                `model "${entry.name}.ob2" declares rig "${rig}" but uses label(s) ${strays.join(', ')} that no ${rig} model here uses`,
+                `re-import it (npx tsx tools/plugins/import/FromLostCityRev.ts --plugin ${entry.plugin} --from-manifest), or for a model you made, label it as that rig's 289 models are`
+            );
+        } else {
+            relabelledModels++;
+        }
     } else if (model.rigged) {
         // rig labels are re-assigned per model between revisions, so an imported rigged model
         // animates into mangled limbs unless it has been re-labelled for this revision
@@ -163,6 +272,9 @@ if (fs.existsSync(modelsRoot())) {
 }
 if (!failed) {
     ok(`${declaredModels.size} model file(s) match their declarations`);
+}
+if (relabelledModels > 0) {
+    ok(`${relabelledModels} rigged model(s), imported or made, carry only this revision's rig labels`);
 }
 
 // 6b: upstream must still sit below every plugin base. Sync rebuilds a pack by deleting

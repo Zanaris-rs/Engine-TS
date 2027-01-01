@@ -6,6 +6,7 @@ import { buildJag } from '#tools/pack/core/Jag.js';
 import { Build, hashBytes } from '#tools/pack/core/Packer.js';
 import { stripComments } from '#tools/pack/core/Text.js';
 import { UnitContext } from '#tools/pack/core/Unit.js';
+import { interfaceFiles, pluginInterfaceIds } from '#tools/plugins/BuildPlan.js'; // @plugin-hook
 
 type Src = Record<string, string | number>;
 type Component = { root: string | null; children: number[]; src: Src };
@@ -350,7 +351,7 @@ function encodeComponent(b: Build, ctx: UnitContext, source: string, com: Compon
 }
 
 export function declareInterfaces(b: Build): void {
-    const files = b.files('scripts', '.if');
+    const files = interfaceFiles(b.src, b.files('scripts', '.if')); // @plugin-hook: interface overrides (API 1.4)
     const removed = Array.from(b.removed).filter(file => file.endsWith('.if'));
     const candidates = b.fresh || b.isFull('ids') ? files : files.filter(file => b.isChanged(file));
     if (candidates.length === 0 && removed.length === 0) {
@@ -390,6 +391,10 @@ export function declareInterfaces(b: Build): void {
             if (line.startsWith('[')) {
                 coms.push(line.substring(1, line.length - 1));
             }
+        }
+
+        if (pluginInterfaceIds(file, inter, coms, name => pack.has(name))) {
+            continue; // @plugin-hook: plugin interface ids come from the sync's plugin range (API 1.4)
         }
 
         let prevText = b.store.getText(`nm/${file}`);
@@ -567,7 +572,7 @@ function decodeEntries(body: Uint8Array): Entry[] {
 }
 
 export function packInterfaces(b: Build): void {
-    const files = b.files('scripts', '.if');
+    const files = interfaceFiles(b.src, b.files('scripts', '.if')); // @plugin-hook: interface overrides (API 1.4)
     const pack = b.pack('interface');
     const orderText = b.exists('pack/interface.order') ? b.readText('pack/interface.order') : '';
     const order = orderText
@@ -599,6 +604,11 @@ export function packInterfaces(b: Build): void {
             b.packer.putUnit(`u/if/${file}`, null, b);
             changed = true;
         }
+    }
+    const live = new Set(files);
+    for (const key of Array.from(b.store.keys('u/if/')).filter(key => !live.has(key.substring('u/if/'.length)))) {
+        b.packer.putUnit(key, null, b); // @plugin-hook: a file an interface override took out of the build, or put back (API 1.4)
+        changed = true;
     }
 
     const scratch = Packet.alloc(5);

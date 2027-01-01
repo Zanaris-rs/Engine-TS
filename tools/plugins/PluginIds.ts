@@ -11,7 +11,7 @@
  * missing model, and the client's on-demand loop never requests a version-0 file. The cost is
  * memory for default config objects across the gap - roughly 13-15 MB for the bases below.
  */
-export const PLUGIN_PACK_TYPES = ['obj', 'loc', 'npc', 'model', 'seq', 'spotanim', 'varp', 'varbit'] as const;
+export const PLUGIN_PACK_TYPES = ['obj', 'loc', 'npc', 'model', 'seq', 'spotanim', 'varp', 'varbit', 'map', 'interface', 'inv'] as const;
 
 export type PluginPackType = (typeof PLUGIN_PACK_TYPES)[number];
 
@@ -34,6 +34,20 @@ export const PLUGIN_ID_BASE: Record<PluginPackType, number> = {
     // array - but upstream grows fast here (178 at 289, 2112 at 377), so the base has to sit
     // well clear of that.
     varbit: 4000,
+
+    // map file ids (API 1.3): each plugin square takes two, m{X}_{Z} and l{X}_{Z}, derived from
+    // its maps/*.jm2 rather than declared. Upstream uses 0-1109 at 289; the client keys map files
+    // by a 16-bit id in the versionlist's map_index.
+    map: 4000,
+
+    // interface and component ids (API 1.4): derived from a plugin's .if files rather than
+    // declared. Upstream uses 0-11941 at 289 and reaches 18785 at 377-wip, so 40000 clears both
+    // with room for later revisions to grow.
+    interface: 40000,
+
+    // inventories (API 1.5): server-side only - the client never loads inv configs, and the wire
+    // names an inventory by the interface component showing it. Upstream uses 0-227 at 289.
+    inv: 1000,
 
     // npc is the exception. Npc type ids are packed into 11 bits by the player/npc info encoder
     // (`src/network/rsbuf/info.ts` -> `pbit(11, ntype)`), and `pbit` masks silently rather than
@@ -65,7 +79,20 @@ export const PLUGIN_ID_CEILING: Record<PluginPackType, number> = {
     loc: 16384,
 
     // 11-bit protocol limit in the info encoder, and pbit masks silently too.
-    npc: 2048
+    npc: 2048,
+
+    // map_index stores file ids as u16; the packer's index buffer is the tighter bound
+    map: 50000,
+
+    // Interfaces are not an indexed pack: every component goes into one `data` file, so the
+    // packer's 50,000-entry index buffer does not apply. The client reads ids as u16 and sizes
+    // `IfType.list` from the count the packer writes (sparse ids leave null slots, which every
+    // loop over the list skips). 65535 marks a new root layer in that file, and an overlayer is
+    // written as `id + 0x100` in a u16, so the highest usable id is 65279.
+    interface: 65280,
+
+    // server-side only; bounded by the packer's index buffer
+    inv: 50000
 };
 
 export function isPluginPackType(value: string): value is PluginPackType {

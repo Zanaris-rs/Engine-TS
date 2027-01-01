@@ -54,6 +54,19 @@ describe('plugin id ceilings still match the source they were derived from', () 
     });
 });
 
+describe('the interface ceiling matches the interface file format', () => {
+    it('ids are u16, 65535 starts a new root layer, and an overlayer is written as id + 0x100', () => {
+        // the server decodes the same client file the client does
+        const src = engineSource('src/cache/config/Component.ts');
+        assert.match(src, /let id = dat\.g2\(\);/, 'component ids are no longer read as u16');
+        assert.match(src, /if \(id === 65535\)/, 'the root layer marker is no longer 65535');
+        assert.match(src, /\(\(com\.overLayer - 1\) << 8\) \+ dat\.g1\(\)/, 'the overlayer encoding changed');
+        const packer = engineSource('tools/pack/interface/Interfaces.ts');
+        assert.match(packer, /out\.p2\(id\('interface', `\$\{com\.root\}:\$\{src\.overlayer\}`\) \+ 0x100\)/, 'the packer no longer writes an overlayer as id + 0x100');
+        assert.strictEqual(PLUGIN_ID_CEILING.interface, 0xffff - 0x100 + 1);
+    });
+});
+
 describe('plugin id ranges are internally coherent', () => {
     it('every type has a base and a ceiling, and the base leaves room', () => {
         for (const type of PLUGIN_PACK_TYPES) {
@@ -69,8 +82,9 @@ describe('plugin id ranges are internally coherent', () => {
 
     it('no type exceeds the packer index buffer', () => {
         // PackedData and the versionlist both use Packet.alloc(3) - 100,000 bytes - at 2 bytes
-        // per entry, so anything at or above 50,000 throws a RangeError during the build
-        for (const type of PLUGIN_PACK_TYPES) {
+        // per entry, so anything at or above 50,000 throws a RangeError during the build.
+        // Interfaces are not an indexed pack: they go into one file, bounded by the client's u16.
+        for (const type of PLUGIN_PACK_TYPES.filter(t => t !== 'interface')) {
             assert.ok(PLUGIN_ID_CEILING[type] <= 50000, `${type} ceiling ${PLUGIN_ID_CEILING[type]} exceeds the packer's 50,000 entry limit`);
         }
     });

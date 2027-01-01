@@ -5,6 +5,7 @@ import path from 'path';
 import Environment from '#/util/Environment.js';
 import IdPack from '#tools/pack/core/IdPack.js';
 import { PLUGIN_ID_BASE, PLUGIN_ID_CEILING, PLUGIN_PACK_TYPES, PluginPackType, isPluginPackType } from '#tools/plugins/PluginIds.js';
+import { interfaceEntriesIn, interfaceOrder } from '#tools/plugins/PluginInterfaces.js';
 
 /** One declared id from a plugin's `plugin.pack` fragment, before allocation. */
 export type RawEntry = {
@@ -41,6 +42,11 @@ export function pluginsRoot(): string {
 
 export function modelsRoot(): string {
     return path.resolve(`${Environment.build.srcDir}/models/plugins`);
+}
+
+/** Where plugin sprites live (API 1.4): `sprites/plugins/<name>/<sprite>.png`, with `meta/<sprite>.opt` beside them. */
+export function spritesRoot(): string {
+    return path.resolve(`${Environment.build.srcDir}/sprites/plugins`);
 }
 
 export function packPath(type: PluginPackType): string {
@@ -82,6 +88,40 @@ export function readFragments(): RawEntry[] {
         entries.push(...parseFragment(fs.readFileSync(file, 'utf8'), plugin, file));
     }
 
+    entries.push(...squareEntries());
+    entries.push(...interfaceEntries());
+    return entries;
+}
+
+/**
+ * Interface and component ids for every plugin `.if` file (API 1.4). Like map ids they are
+ * derived from the files rather than declared; see PluginInterfaces.ts.
+ */
+export function interfaceEntries(): RawEntry[] {
+    return interfaceEntriesIn(path.resolve(Environment.build.srcDir), listPlugins());
+}
+
+/**
+ * Map ids for every plugin square (API 1.3). A square is `scripts/plugins/<name>/maps/m{X}_{Z}.jm2`
+ * and needs two file ids, `m{X}_{Z}` for its terrain and `l{X}_{Z}` for its locs. They are derived
+ * from the files rather than declared, and pinned in the lock like any other id.
+ */
+export function squareEntries(): RawEntry[] {
+    const entries: RawEntry[] = [];
+    for (const plugin of listPlugins()) {
+        const dir = path.join(pluginsRoot(), plugin, 'maps');
+        if (!fs.existsSync(dir)) {
+            continue;
+        }
+        for (const name of fs.readdirSync(dir).sort()) {
+            const m = name.match(/^m(\d+_\d+)\.jm2$/);
+            if (m) {
+                const file = path.join(dir, name);
+                entries.push({ type: 'map', id: 'auto', name: `m${m[1]}`, plugin, file, line: 1 });
+                entries.push({ type: 'map', id: 'auto', name: `l${m[1]}`, plugin, file, line: 1 });
+            }
+        }
+    }
     return entries;
 }
 
@@ -105,6 +145,14 @@ export function parseFragment(text: string, plugin: string, file: string): RawEn
             }
 
             const [type, rawId, name] = parts;
+
+            if (type === 'map') {
+                throw new Error(`${file}:${i + 1}: map ids are not declared - each maps/m{X}_{Z}.jm2 in the plugin gets its own`);
+            }
+
+            if (type === 'interface') {
+                throw new Error(`${file}:${i + 1}: interface ids are not declared - the sync reads them off the plugin's interfaces/*.if files`);
+            }
 
             if (!isPluginPackType(type)) {
                 throw new Error(`${file}:${i + 1}: unknown pack type "${type}" (expected one of ${PLUGIN_PACK_TYPES.join(', ')})`);
@@ -165,21 +213,40 @@ export function buildPack(type: PluginPackType, entries: PluginEntry[]): IdPack 
 
 export type PackDrift = {
     type: PluginPackType;
+    /** The file that drifted, e.g. `npc.pack` or `interface.order`. */
+    label: string;
+    file: string;
     expected: string;
     actual: string;
 };
 
+export function interfaceOrderPath(): string {
+    return path.resolve(`${Environment.build.srcDir}/pack/interface.order`);
+}
+
 /** Types whose on-disk pack does not match what the fragments describe. */
 export function findDrift(entries: PluginEntry[]): PackDrift[] {
     const drift: PackDrift[] = [];
+    const read = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
 
     for (const type of PLUGIN_PACK_TYPES) {
         const expected = serialize(buildPack(type, entries));
         const file = packPath(type);
-        const actual = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+        const actual = read(file);
 
         if (expected !== actual) {
-            drift.push({ type, expected, actual });
+            drift.push({ type, label: `${type}.pack`, file, expected, actual });
+        }
+    }
+
+    // the interface packer also needs every id in pack/interface.order (API 1.4)
+    {
+        const file = interfaceOrderPath();
+        const actual = read(file);
+        const ids = entries.filter(e => e.type === 'interface').map(e => e.id);
+        const expected = interfaceOrder(actual, ids, PLUGIN_ID_BASE.interface);
+        if (expected !== actual) {
+            drift.push({ type: 'interface', label: 'interface.order', file, expected, actual });
         }
     }
 
@@ -287,7 +354,8 @@ export function resolve(raw: RawEntry[], lock: Lock): { entries: PluginEntry[]; 
 
     for (const type of PLUGIN_PACK_TYPES) {
         const ofType = raw.filter(e => e.type === type);
-        if (ofType.length === 0) {
+        // a type whose last symbol went away still has to tombstone what it held
+        if (ofType.length === 0 && Object.keys(next.assigned[type] ?? {}).length === 0) {
             continue;
         }
 

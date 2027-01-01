@@ -7,6 +7,7 @@ import { printWarning } from '#/util/Logger.js';
 import { BinReader, BinWriter, sameBytes } from '#tools/pack/core/Bin.js';
 import { Build, MapPart } from '#tools/pack/core/Packer.js';
 import { saveCrcs, loadCrcs } from '#tools/pack/media/Ondemand.js';
+import { changedPluginSquares, mapPlanText, patchMapText, pluginSquareFile } from '#tools/plugins/BuildPlan.js'; // @plugin-hook
 
 type Tile = { h: number; overlayId: number; overlayShape: number; overlayRot: number; flags: number; underlay: number };
 type Loc = { id: number; shape: number; angle: number };
@@ -247,6 +248,10 @@ export function packMaps(b: Build, maps: BlobStore): Set<string> {
     }
     const mismatched: string[] = [];
 
+    // @plugin-hook: squares whose plugin patches or plugin source changed since the last build (API 1.3)
+    const pluginSquares = new Set(changedPluginSquares(b.src, b.store.getText('fp/plugin-maps') ?? ''));
+    const resolve = (type: 'loc' | 'npc' | 'obj', name: string) => b.pack(type).getByName(name);
+
     const scratch = Packet.alloc(5);
     try {
         for (let id = 0; id < pack.max; id++) {
@@ -256,17 +261,17 @@ export function packMaps(b: Build, maps: BlobStore): Set<string> {
             }
 
             const xz = name.slice(1);
-            const file = `maps/m${xz}.jm2`;
+            const file = pluginSquareFile(b.src, xz) ?? `maps/m${xz}.jm2`; // @plugin-hook: a plugin's own square (API 1.3)
             if (!b.exists(file)) {
                 printWarning(`missing map m${xz}`);
                 continue;
             }
 
-            if (!all && !b.isChanged(file)) {
+            if (!all && !b.isChanged(file) && !pluginSquares.has(xz)) {
                 continue;
             }
 
-            const map = readMap(b.readText(file));
+            const map = readMap(patchMapText(b.src, xz, b.readText(file), resolve)); // @plugin-hook: map patches (API 1.3)
             for (const [type, ids] of [
                 ['loc', Array.from(map.loc.values(), list => list.map(loc => loc.id))],
                 ['npc', Array.from(map.npc.values())],
@@ -385,6 +390,7 @@ export function packMaps(b: Build, maps: BlobStore): Set<string> {
     if (!maps.has('ready')) {
         maps.put('ready', Uint8Array.of(1));
     }
+    b.store.putText('fp/plugin-maps', mapPlanText(b.src)); // @plugin-hook
     saveCrcs(b, 4, crcs);
     return dirtyMaps;
 }

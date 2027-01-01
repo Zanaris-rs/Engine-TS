@@ -114,6 +114,7 @@ export default class NpcType extends ConfigType {
     patrolCoord: number[] = [];
     patrolDelay: number[] = [];
     givechase = true;
+    follower = false; // @plugin-hook npc follower=yes (API 1.6): see src/plugins/NpcFollower.ts
 
     postDecode() {
         if (this.maxrange === -1) {
@@ -244,6 +245,8 @@ export default class NpcType extends ConfigType {
             this.givechase = false;
         } else if (code === 214) {
             this.regenrate = dat.g2();
+        } else if (code === 215) {
+            this.follower = true; // @plugin-hook
         } else if (code === 249) {
             this.params = ParamHelper.decodeParams(dat);
         } else if (code === 250) {
