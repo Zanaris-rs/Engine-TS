@@ -208,7 +208,7 @@
         }
 
         document.addEventListener('keydown', function (e) {
-            if ((e.ctrlKey || e.metaKey) && e.altKey) {
+            if ((e.ctrlKey || e.metaKey) && e.altKey && !embedder) {
                 if (e.code === 'KeyI') {
                     e.preventDefault();
                     let controls = localStorage.getItem('hideControls');
@@ -252,7 +252,7 @@
             alert('Please reload the page to apply the changes.');
         }
 
-        function setSize(size) {
+        function setSize(size, save = true) {
             let canvas = document.getElementById('canvas');
             if (size == null) { size = document.getElementById('size').value; }
 
@@ -302,14 +302,94 @@
                     break;
             }
             document.getElementById('size').value = size;
-            localStorage.setItem('canvasSize', size);
+            if (save) { localStorage.setItem('canvasSize', size); }
         }
 
         window.addEventListener('resize', function () {
             let size = localStorage.getItem('canvasSize');
-            if (size === 'auto') {
-                setSize('auto');
+            if (size === 'auto' || fullscreenFit) {
+                setSize('auto', !fullscreenFit);
             }
+        });
+
+        /*
+         * Embedded in a page that draws these controls itself (zanaris.rs/play
+         * puts them in the game pane's menu), the strip under the canvas goes
+         * and the page drives the same settings by postMessage:
+         *
+         *   { zanarisGame: 1, do: 'embed' }                     hide the strip; answers with the state
+         *   { zanarisGame: 1, do: 'size', size: '1'|'2'|'3'|'auto' }
+         *   { zanarisGame: 1, do: 'filter', filter: 'auto'|'pixelated' }
+         *   { zanarisGame: 1, do: 'keyboard', mode: 'hybrid'|'canvas'|'native' }  takes effect on the next load
+         *   { zanarisGame: 1, do: 'fit', on: true|false }       fit the window while the page holds the frame full screen
+         *   { zanarisGame: 1, do: 'screenshot' }                answers { zanarisGame: 1, screenshot: <png data URL> }
+         *
+         * Every change answers { zanarisGame: 1, state: { size, filter, keyboard } }.
+         * Only the pages below may embed it this way: a screenshot is a picture of
+         * the player's session.
+         */
+        const EMBEDDERS = ['https://zanaris.rs'];
+        let embedder = null;
+        let fullscreenFit = false;
+
+        function mayEmbed(origin) {
+            if (EMBEDDERS.includes(origin)) { return true; }
+            try {
+                const url = new URL(origin);
+                return url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname.endsWith('.localhost'));
+            } catch {
+                return false;
+            }
+        }
+
+        function embedState() {
+            return {
+                size: localStorage.getItem('canvasSize') || '1',
+                filter: localStorage.getItem('filtering') === 'true' ? 'pixelated' : 'auto',
+                keyboard: isMobile() ? (localStorage.getItem('mobileKeyboardMode') || 'hybrid') : null
+            };
+        }
+
+        window.addEventListener('message', function (e) {
+            const m = e.data;
+            if (window.parent === window || e.source !== window.parent || !m || m.zanarisGame !== 1 || !mayEmbed(e.origin)) { return; }
+            if (embedder && e.origin !== embedder) { return; }
+            const answer = extra => window.parent.postMessage(Object.assign({ zanarisGame: 1 }, extra), e.origin);
+
+            switch (m.do) {
+                case 'embed':
+                    embedder = e.origin;
+                    clearTimeout(timer);
+                    document.getElementById('controls').style.display = 'none';
+                    document.getElementById('hide-message').style.display = 'none';
+                    setSize(fullscreenFit ? 'auto' : embedState().size, false);
+                    break;
+                case 'size':
+                    if (!['1', '2', '3', 'auto'].includes(m.size)) { return; }
+                    localStorage.setItem('canvasSize', m.size);
+                    if (!fullscreenFit) { setSize(m.size); }
+                    break;
+                case 'filter':
+                    if (m.filter !== 'auto' && m.filter !== 'pixelated') { return; }
+                    localStorage.setItem('filtering', m.filter === 'pixelated');
+                    setFilter(m.filter);
+                    break;
+                case 'keyboard':
+                    if (!['hybrid', 'canvas', 'native'].includes(m.mode)) { return; }
+                    localStorage.setItem('mobileKeyboardMode', m.mode);
+                    document.getElementById('mobilekeyboard').value = m.mode;
+                    break;
+                case 'fit':
+                    fullscreenFit = m.on === true;
+                    setSize(fullscreenFit ? 'auto' : embedState().size, false);
+                    break;
+                case 'screenshot':
+                    answer({ screenshot: document.getElementById('canvas').toDataURL('image/png') });
+                    return;
+                default:
+                    return;
+            }
+            answer({ state: embedState() });
         });
 
         function setFilter(type) {
