@@ -556,5 +556,35 @@ Content developers should run `npm start`. The server will watch for changes to 
 
 Engine developers should run `npm run dev`. This does what `npm start` does above, but also completely restarts the server when engine code has changed.
 
+## Running on a small host
+
+`npm start` runs the TypeScript through tsx. That is what live reload needs, but
+it costs memory: an esbuild helper process for each thread, and a transpile cache
+in every thread. On a host with 512 MB, compile to plain JavaScript and run it on
+node alone:
+
+```sh
+npm run build:js      # src/ and tools/ -> out/, same layout
+npm run start:small   # node out/src/app.js with a small heap
+```
+
+Pack the cache first (`npm run build`, or copy a packed `data/pack/`):
+`start:small` caps the heap at 160 MB, which is plenty for a running world but
+not for the packer. Set `node.production` in `data/config/world.json`: the
+compiled build has no live reload. Rerun `build:js` after every engine change.
+
+`start:small` passes `--max-old-space-size=160 --max-semi-space-size=4
+--optimize-for-size`. V8 grows its heap toward whatever limit it is given before
+it collects hard, so a smaller limit is what keeps a world's resident size close
+to what it actually uses.
+
+Measured on revision 289, one world with login, friend and logger off:
+
+| | `npm start` (tsx) | `npm run start:small` |
+| --- | --- | --- |
+| idle, resident | ~550 MB (~470 MB + ~80 MB esbuild helpers) | ~180-220 MB |
+| 29 players, Linux container capped at 512 MB | - | 188 MB, peak 192 MB |
+| average tick, 29 players | 2.3 ms | 3.0 ms |
+
 ## License
 This project is licensed under the [MIT License](https://opensource.org/licenses/MIT). See the [LICENSE](LICENSE) file for details.
