@@ -12,7 +12,8 @@
 -- id, a bank note already folded to its item by the website, which also
 -- checks the item can be traded), a quantity and a price each in coins
 -- (1..2147483647), and a note of 0..80 characters with no control
--- characters.
+-- characters and none of the invisible ones that reorder or hide text (bidi
+-- overrides and isolates, zero-width spaces and joiners).
 --
 -- - **One per item per side.** (account_id, item, side) is unique. Posting
 --   again for the same item and side updates the listing and bumps it; it
@@ -23,6 +24,11 @@
 --   keep an offer at the top.
 -- - **Twenty live listings** an account. An update to one of them, or a
 --   renewal while under the limit, still works.
+-- - **Taking one down** hides it at once and marks it withdrawn_at; it is
+--   not deleted. Posting the same item and side again brings the row back
+--   with its posted_at, as renewing does, so taking down and posting again
+--   cannot put an offer back at the top either. A withdrawn row is deleted
+--   on the same clock as an expired one.
 -- - **Expired** listings are hidden from everyone but their owner, who can
 --   renew them for thirty days after they expire. Then they are deleted.
 -- - **Staff removal** is a soft hide: staff_removed_at, staff_removed_by and
@@ -58,6 +64,7 @@ CREATE TABLE IF NOT EXISTS "market_offer" (
     "staff_removed_at" TIMESTAMPTZ(3),
     "staff_removed_by" TEXT,
     "staff_reason" TEXT,
+    "withdrawn_at" TIMESTAMPTZ(3),
 
     CONSTRAINT "market_offer_pkey" PRIMARY KEY ("id"),
     CONSTRAINT "market_offer_account_id_fkey" FOREIGN KEY ("account_id") REFERENCES "account"("id") ON DELETE CASCADE,
@@ -101,10 +108,11 @@ END;
 $$;
 
 -- The note as stored, or NULL when it is not one: trimmed, 0..80 characters,
--- no control characters.
+-- no control characters, and none of the format characters that reorder or
+-- hide what is shown beside it.
 CREATE OR REPLACE FUNCTION accounts.market_clean_note(p_note text) RETURNS text
 LANGUAGE sql IMMUTABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
-    SELECT CASE WHEN length(n) <= 80 AND n !~ '[[:cntrl:]]' THEN n END
+    SELECT CASE WHEN length(n) <= 80 AND n !~ '[[:cntrl:]]' AND n !~ '[­؜᠎​-‏‪-‮⁠-⁤⁦-⁩﻿]' THEN n END
       FROM (SELECT btrim(coalesce(p_note, '')) AS n) t;
 $$;
 
@@ -116,11 +124,13 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
      WHERE o.account_id = p_account_id
        AND o.id <> coalesce(p_except, 0)
        AND o.staff_removed_at IS NULL
+       AND o.withdrawn_at IS NULL
        AND o.bumped_at > now() - interval '7 days';
 $$;
 
--- Deletes every listing past its time: expired more than thirty days ago, or
--- removed by staff more than seven days ago.
+-- Deletes every listing past its time: expired, or taken down, more than
+-- thirty days after its seven were up; or removed by staff more than seven
+-- days ago.
 CREATE OR REPLACE FUNCTION accounts.market_purge() RETURNS void
 LANGUAGE sql SECURITY DEFINER SET search_path = public, pg_temp AS $$
     DELETE FROM public.market_offer o
@@ -170,7 +180,8 @@ BEGIN
 
     SELECT o.id, o.note, o.staff_removed_at INTO v_existing
       FROM public.market_offer o
-     WHERE o.account_id = v_author.account_id AND o.item = p_item AND o.side = p_side;
+     WHERE o.account_id = v_author.account_id AND o.item = p_item AND o.side = p_side
+       FOR UPDATE;
 
     IF v_existing.staff_removed_at IS NOT NULL THEN
         RETURN QUERY SELECT 'removed'::text, NULL::bigint; RETURN;
@@ -189,13 +200,15 @@ BEGIN
        SET quantity = excluded.quantity,
            price = excluded.price,
            note = excluded.note,
-           bumped_at = excluded.bumped_at
+           bumped_at = excluded.bumped_at,
+           withdrawn_at = NULL
     RETURNING 'ok'::text, m.id;
 END;
 $$;
 
 -- The caller's own listing, locked, or a result saying why not: 'not_found'
--- for a listing that is not theirs, 'removed' for one staff removed.
+-- for a listing that is not theirs or was taken down, 'removed' for one
+-- staff removed.
 CREATE OR REPLACE FUNCTION accounts.market_own(p_username text, p_id bigint, OUT result text, OUT account_id int, OUT muted boolean, OUT note text, OUT live boolean)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
@@ -211,7 +224,7 @@ BEGIN
     PERFORM pg_advisory_xact_lock(hashtext('market:' || v_author.account_id));
     SELECT o.note, o.staff_removed_at, o.bumped_at INTO v_row
       FROM public.market_offer o
-     WHERE o.id = p_id AND o.account_id = v_author.account_id
+     WHERE o.id = p_id AND o.account_id = v_author.account_id AND o.withdrawn_at IS NULL
        FOR UPDATE;
 
     IF NOT FOUND THEN
@@ -267,8 +280,10 @@ BEGIN
 END;
 $$;
 
--- Takes a listing down, deleting it. A listing staff removed stays until its
--- seven days are up. 'ok' | 'not_found' | 'banned' | 'removed'.
+-- Takes a listing down: hidden at once, kept (with its posted_at) until the
+-- purge, so posting it again does not make it new. A listing staff removed
+-- stays until its seven days are up. 'ok' | 'not_found' | 'banned' |
+-- 'removed'.
 CREATE OR REPLACE FUNCTION accounts.market_delete(p_username text, p_id bigint) RETURNS text
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
@@ -276,7 +291,7 @@ DECLARE
 BEGIN
     v_own := accounts.market_own(p_username, p_id);
     IF v_own.result <> 'ok' THEN RETURN v_own.result; END IF;
-    DELETE FROM public.market_offer WHERE id = p_id;
+    UPDATE public.market_offer SET withdrawn_at = now() WHERE id = p_id;
     RETURN 'ok';
 END;
 $$;
@@ -302,6 +317,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
       FROM public.market_offer o
       JOIN public.account a ON a.id = o.account_id
      WHERE a.username = p_username
+       AND o.withdrawn_at IS NULL
        AND ((o.staff_removed_at IS NULL AND o.bumped_at > now() - interval '37 days')
             OR o.staff_removed_at > now() - interval '7 days')
      ORDER BY o.posted_at DESC, o.id DESC;
@@ -326,6 +342,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
       JOIN public.account a ON a.id = o.account_id
       LEFT JOIN public.account_login l ON l.account_id = a.id AND l.profile = accounts.public_profile()
      WHERE o.staff_removed_at IS NULL
+       AND o.withdrawn_at IS NULL
        AND o.bumped_at > now() - interval '7 days'
        AND (a.banned_until IS NULL OR a.banned_until <= now())
        AND (p_item IS NULL OR o.item = p_item)
@@ -351,12 +368,12 @@ DECLARE
     v_reason text := btrim(coalesce(p_reason, ''));
 BEGIN
     IF NOT accounts.is_staff(p_actor) THEN RETURN 'forbidden'; END IF;
-    IF length(v_reason) < 1 OR length(v_reason) > 200 OR v_reason ~ '[[:cntrl:]]' THEN
+    IF length(v_reason) < 1 OR length(v_reason) > 200 OR v_reason ~ '[[:cntrl:]]' OR v_reason ~ '[­؜᠎​-‏‪-‮⁠-⁤⁦-⁩﻿]' THEN
         RETURN 'bad_reason';
     END IF;
     UPDATE public.market_offer
        SET staff_removed_at = now(), staff_removed_by = p_actor, staff_reason = v_reason
-     WHERE id = p_id AND staff_removed_at IS NULL;
+     WHERE id = p_id AND staff_removed_at IS NULL AND withdrawn_at IS NULL;
     IF NOT FOUND THEN RETURN 'not_found'; END IF;
     RETURN 'ok';
 END;
