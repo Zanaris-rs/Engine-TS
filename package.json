@@ -13,6 +13,7 @@
   "scripts": {
     "account": "tsx tools/server/account.ts",
     "build": "tsx tools/pack/Build.ts",
+    "cdn:export": "tsx tools/server/cdn-export.ts",
     "clean": "tsx tools/pack/Clean.ts",
     "prune-ids": "tsx tools/pack/PruneIds.ts",
     "db:migrate": "tsx tools/server/prisma-multi.ts migrate deploy",
