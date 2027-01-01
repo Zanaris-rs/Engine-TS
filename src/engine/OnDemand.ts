@@ -123,7 +123,7 @@ class OnDemand {
             return this.worker;
         }
 
-        const worker = new Worker(workerUrl('./OnDemandThread.ts', import.meta.url)) as WorkerWithTransfers;
+        const worker = new Worker(workerUrl('engine/OnDemandThread.ts')) as WorkerWithTransfers;
         this.worker = worker;
 
         worker.on('message', (msg: OnDemandWorkerMessage) => this.onWorkerMessage(msg));

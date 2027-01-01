@@ -583,8 +583,28 @@ Measured on revision 289, one world with login, friend and logger off:
 | | `npm start` (tsx) | `npm run start:small` |
 | --- | --- | --- |
 | idle, resident | ~550 MB (~470 MB + ~80 MB esbuild helpers) | ~180-220 MB |
-| 29 players, Linux container capped at 512 MB | - | 188 MB, peak 192 MB |
+| 29 players, Linux container capped at 512 MB | - | 165-188 MB, peak 170-192 MB |
 | average tick, 29 players | 2.3 ms | 3.0 ms |
+
+### One executable
+
+With [Bun](https://bun.sh) installed, `npm run build:bin` puts the runtime,
+the engine and its workers in one file, `out/bin/world`, with no `node_modules`
+beside it. Build for another machine with a target:
+
+```sh
+npm run build:bin -- --target=bun-linux-x64     # out/bin/world-linux-x64
+npm run build:bin -- --target=bun-linux-arm64   # out/bin/world-linux-arm64
+```
+
+Copy the file to the host and run it from a world directory (`data/`, `public/`,
+`view/`), the same as `npm start`. The same rules as `start:small` apply: pack
+first, production on, and rebuild after every engine change.
+
+The executable trades some memory for having nothing to install. In the same
+512 MB Linux container with 29 players it sat at ~235 MB, peaking at ~255 MB,
+against ~165 MB for `start:small`. Its ticks were slightly faster: 7.0 ms
+against 8.9 ms on that container.
 
 ## License
 This project is licensed under the [MIT License](https://opensource.org/licenses/MIT). See the [LICENSE](LICENSE) file for details.

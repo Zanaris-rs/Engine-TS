@@ -39,7 +39,10 @@ for (const dir of sourceDirs) {
     walk(path.join(root, dir));
 }
 
-fs.rmSync(outDir, { recursive: true, force: true });
+// Only what this script writes: out/bin/ holds the build:bin executables.
+for (const dir of sourceDirs) {
+    fs.rmSync(path.join(outDir, dir), { recursive: true, force: true });
+}
 
 await build({
     entryPoints,

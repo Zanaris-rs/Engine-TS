@@ -13,6 +13,7 @@
   "scripts": {
     "account": "tsx tools/server/account.ts",
     "build": "tsx tools/pack/Build.ts",
+    "build:bin": "tsx tools/build/CompileBin.ts",
     "build:js": "tsx tools/build/CompileJs.ts",
     "clean": "tsx tools/pack/Clean.ts",
     "prune-ids": "tsx tools/pack/PruneIds.ts",

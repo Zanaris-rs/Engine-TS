@@ -38,9 +38,9 @@ if (OnDemand.cache.count(0) !== 9 || OnDemand.cache.count(2) === 0 || !fs.exists
 }
 
 if (Environment.easyStartup) {
-    new Worker(workerUrl('./login.ts', import.meta.url));
-    new Worker(workerUrl('./friend.ts', import.meta.url));
-    new Worker(workerUrl('./logger.ts', import.meta.url));
+    new Worker(workerUrl('login.ts'));
+    new Worker(workerUrl('friend.ts'));
+    new Worker(workerUrl('logger.ts'));
 }
 
 await World.start();

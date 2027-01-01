@@ -241,9 +241,9 @@ class World {
      * never post to.
      */
     private startThreads(): void {
-        this.loginThread = new Worker(workerUrl('../server/login/LoginThread.ts', import.meta.url));
-        this.friendThread = new Worker(workerUrl('../server/friend/FriendThread.ts', import.meta.url));
-        this.loggerThread = Environment.logger.enabled ? new Worker(workerUrl('../server/logger/LoggerThread.ts', import.meta.url)) : null;
+        this.loginThread = new Worker(workerUrl('server/login/LoginThread.ts'));
+        this.friendThread = new Worker(workerUrl('server/friend/FriendThread.ts'));
+        this.loggerThread = Environment.logger.enabled ? new Worker(workerUrl('server/logger/LoggerThread.ts')) : null;
 
         this.loginThread.on('message', msg => {
             try {
@@ -1910,7 +1910,7 @@ class World {
     }
 
     private createDevThread() {
-        this.devThread = new Worker(workerUrl('../cache/DevThread.ts', import.meta.url));
+        this.devThread = new Worker(workerUrl('cache/DevThread.ts'));
 
         this.devThread.on('message', msg => {
             try {
