@@ -365,6 +365,17 @@ management.post('/shutdown', async (_req, reply) => {
     return { stopping: true, alreadyStopping: !accepted };
 });
 
+// Who is logged in and where, for a bot director on the same machine (04bot's
+// `npm run world`), which brings bots to where people are playing. Loopback
+// only, like the rest of the management surface.
+management.get('/players', async () => {
+    const players: { name: string; level: number; x: number; z: number }[] = [];
+    for (const player of World.playerLoop.all()) {
+        players.push({ name: player.username, level: player.level, x: player.x, z: player.z });
+    }
+    return { players };
+});
+
 export async function startManagementWeb() {
     // loopback only: this server is not behind Caddy and bootstrap.sh sets no
     // host firewall, so reach it with `ssh -L 8898:localhost:8898` like the rest
