@@ -305,3 +305,67 @@ example: "You call on the dead. A skeleton claws its way up beside you."
 - Timer lengths.
 - Dialogue wording.
 - Which upstream undead models fit best.
+
+## Part C: the full book (2026-12-30)
+
+The owner settled a fifteen-prayer book, one prayer every three levels from 1 to 43, the same
+ladder as the normal prayer book. Every prayer raises one helper; one helper at a time is what
+keeps the book from being too powerful. Asked for: interesting npcs, and right-click options that
+do something useful (the healer's own Heal option, for example).
+
+| Lv | Prayer | Helper | Does | Right-click |
+|---|---|---|---|---|
+| 1 | Grave Rat | grave rat | weak fighter, cheap | Talk-to |
+| 4 | Hearth Shade | hearth shade (ember shade) | Cooking +3 | Talk-to |
+| 7 | Drowned Fisher | drowned fisherman (zombie) | Fishing +3 | Talk-to |
+| 10 | Woodsman's Wake | rotting woodsman (skeleton with a hatchet) | Woodcutting +3 | Talk-to |
+| 13 | Pack of Bones | skeletal packhound | carries 3 items | Check-pack, Unload; use an item on it to load |
+| 16 | Barrow Delver | skeletal miner | Mining +3 | Talk-to |
+| 19 | Restless Step | restless spirit (ghost) | slowly restores run energy | Draw-strength (a burst, on a cooldown) |
+| 22 | Mourner's Touch | mourning ghost | heals 10% when asked, once a minute | Heal |
+| 25 | Rattling Guard | skeleton guard | middling fighter | Talk-to |
+| 28 | Carrion Lure | bloated corpse (wide zombie) | monsters fighting you turn on it | Taunt (pulls nearby monsters onto it) |
+| 31 | Cold Forge | skeletal smith (apron, hammer) | Smithing +3 | Talk-to |
+| 34 | Pale Fingers | zombie monkey | Thieving +3 | Talk-to |
+| 37 | Grave Champion | crowned skeleton knight (human rig: skull, crown, rusted plate, longsword, kiteshield) | strongest fighter | Talk-to |
+| 40 | Nightshade | nightshade (dark shade) | Herblore +3 | Identify-herbs |
+| 43 | Gravedigger | gravedigger (ghoul with a spade) | buries the bones of your kills, normal Prayer experience | Bury-bones |
+
+Owner rulings: names are the prayer's own, not "Raise ..."; the pack holds 3 items, not 6;
+sending items to the bank is a 90+ idea and stays out; Cooking sits low because it is cheap to
+train.
+
+Calls made in building it:
+
+- Raise cost is never more than the prayer's level, so a player at exactly that level can raise
+  it. Drain uses the prayer book's table; the strongest fighter drains like a protection prayer.
+- The pack is a three-slot perm inventory, so its contents survive a logout and come back with the
+  hound. It is an inventory, not obj varps, because RuneScript can't turn an `obj` read from a varp
+  back into the `namedobj` that `inv_add` needs; the inv move commands carry the item across instead.
+  That needed `inv` in the plugin id types: plugin API 1.5. Dismissing it, or running out of points, hands its load back, dropping what
+  doesn't fit. If the hound is killed, or its owner dies with it out, the load drops where it was.
+  Untradeable items can't be loaded.
+- Which prayer is on is one server-side varp; fifteen transmitted toggles mirror it for the buttons.
+- Cooking on the hearth shade was considered and left out: upstream's cooking script needs a real
+  fire or range loc. Lighting dark caves was left out too: every dark area checks its own light.
+- The gravedigger works from the npc_death hook: when its owner is credited with a kill, it buries
+  the bones dropped on that tile a tick later.
+- Recolours in an npc config are 15-bit RGB, which the packer converts to the models' 16-bit HSL. A
+  recolour source must be the RGB value that packs to the model's colour exactly; the helpers' sources
+  were found by trying all 32,768. RGB 0 packs to HSL 0, so a shade's black robe recolours from
+  source 0 (as upstream's Mort'ton shades do with `recol1s=0`).
+- Helpers are followers (`follower=yes`, plugin API 1.6). Upstream's playerfollow walks naively at
+  the player's own square, so in a doorway or corridor it pressed into walls and shuffled at random,
+  and it could never keep up with a running player, which is why the first build teleported it up
+  every few squares. A follower takes the open square beside its owner nearest itself (their last
+  footstep on a near tie, never a square another npc or player stands on), routes there with the
+  players' route finder, runs while two or more squares off, and stands still once beside them.
+  Its combat routes use the same finder, so a fence or corner doesn't stall it short of a fight.
+  The script only teleports it on a level change or past 12 squares; the engine puts it beside its
+  owner after six ticks walled off.
+- A fight it can't reach: twelve ticks in opnpc2 without a swing and it gives that monster up for
+  25 ticks and comes back to follow.
+- Helpers are `blockwalk=none` and `moverestrict=passthru`, so they never body-block their owner or
+  another npc, and the packhound is size 1 (resized up) so it fits through a door with you.
+- Raising plays the crumble-undead cast and impact; dismissing leaves a puff of smoke. The info box
+  under each prayer says what raising it costs.

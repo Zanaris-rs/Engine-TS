@@ -25,6 +25,27 @@ const SEAM_MANIFEST: { file: string; markers: number; hint: string }[] = [
         hint: 'import Plugins, then `Plugins.onCycle(this.currentTick);` as the first line inside the try in cycle()'
     },
     {
+        // follower seams (API 1.6): npc config follower=yes, handled in src/plugins/NpcFollower.ts
+        file: 'src/engine/entity/Npc.ts',
+        markers: 4,
+        hint: 'import NpcFollower; `if (NpcFollower.pathTo(this, this.target)) return;` in pathToTarget after the non-PathingEntity branch; `NpcFollower.pace(this);` after the moveSpeed reset in updateMovement; `if (NpcFollower.follow(this, player)) return;` after the type check in playerFollowMode'
+    },
+    {
+        file: 'src/cache/config/NpcType.ts',
+        markers: 2,
+        hint: '`follower = false;` beside givechase, and decode opcode 215 as `this.follower = true;`'
+    },
+    {
+        file: 'tools/pack/config/codecs/npc.ts',
+        markers: 2,
+        hint: "`if (key === 'follower') return parseBoolean(value);` first in parse(); encode `follower=yes` as server opcode 215 after regenrate"
+    },
+    {
+        file: 'tools/unpack/config/SortNpc.ts',
+        markers: 1,
+        hint: '`follower: 215,` in SERVER_OPCODES'
+    },
+    {
         // packer seams (API 1.1): the packer reads scripts/plugins/_generated/build.json and nothing else
         file: 'tools/pack/script/Compiler.ts',
         markers: 3,

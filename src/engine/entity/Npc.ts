@@ -35,6 +35,7 @@ import ScriptRunner from '#/engine/script/ScriptRunner.js';
 import ScriptState from '#/engine/script/ScriptState.js';
 import ServerTriggerType from '#/engine/script/ServerTriggerType.js';
 import World from '#/engine/World.js';
+import NpcFollower from '#/plugins/NpcFollower.js'; // @plugin-hook
 import LinkList from '#/datastruct/LinkList.js';
 import { printException } from '#/util/Logger.js';
 
@@ -337,6 +338,8 @@ export default class Npc extends PathingEntity {
             return;
         }
 
+        if (NpcFollower.pathTo(this, this.target)) return; // @plugin-hook
+
         if (CoordGrid.intersects(this.x, this.z, this.width, this.length, this.target.x, this.target.z, this.target.width, this.target.length)) {
             this.randomWalk();
             return;
@@ -354,6 +357,7 @@ export default class Npc extends PathingEntity {
         if (this.moveSpeed !== MoveSpeed.INSTANT) {
             this.moveSpeed = this.defaultMoveSpeed();
         }
+        NpcFollower.pace(this); // @plugin-hook
 
         if (this.waypointIndex !== -1) {
             if (this.walktrigger !== -1) {
@@ -875,6 +879,8 @@ export default class Npc extends PathingEntity {
         if (!(player instanceof Player)) {
             throw new Error('[Npc] Target must be a Player for playerfollow mode.');
         }
+
+        if (NpcFollower.follow(this, player)) return; // @plugin-hook
 
         // Set dest to target
         this.pathToTarget();

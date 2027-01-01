@@ -26,6 +26,7 @@ const SERVER_OPCODES: Record<string, number> = {
     members: 211,
     givechase: 213,
     regenrate: 214,
+    follower: 215, // @plugin-hook npc follower=yes (API 1.6)
     param: 249
 };
 

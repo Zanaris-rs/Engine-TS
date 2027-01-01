@@ -41,6 +41,7 @@ const codec: ConfigCodec = {
     crc: 424938091,
 
     parse(key, value, ctx) {
+        if (key === 'follower') return parseBoolean(value); // @plugin-hook npc follower=yes (API 1.6)
         if (STRING_KEYS.includes(key)) {
             return parseString(value);
         } else if (NUMBER_KEYS.includes(key)) {
@@ -337,6 +338,8 @@ const codec: ConfigCodec = {
             } else if (key === 'regenrate') {
                 server.p1(214);
                 server.p2(value as number);
+            } else if (key === 'follower' && value === true) {
+                server.p1(215); // @plugin-hook npc follower=yes (API 1.6)
             }
         }
 

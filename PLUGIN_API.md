@@ -1,7 +1,7 @@
-# Plugin API 1.4
+# Plugin API 1.6
 
 The contract between this server and the plugins that run on it. A plugin written against
-`"api": "^1.4"` keeps working on any server whose `PLUGIN_API_VERSION` is 1.x. The version lives in
+`"api": "^1.6"` keeps working on any server whose `PLUGIN_API_VERSION` is 1.x. The version lives in
 `src/plugins/ApiVersion.ts`.
 
 The API has three layers:
@@ -16,6 +16,20 @@ Most plugins need only the first two. A boss is configs, scripts and a manifest,
 server with this tooling. `content/scripts/plugins/kharzul` is a complete example of new content;
 `content/scripts/plugins/timber` is one of changing upstream's, through a script override, a
 config patch and two loc spawns.
+
+**What changed in 1.6:** followers. An npc config may set `follower=yes` (server-side, opcode 215).
+In `playerfollow` mode a follower heads for the open square beside its target nearest itself (the
+square they last stepped off on a near tie, never one another npc or player stands on), finds its
+way with the route finder players use, runs while it is two or more squares
+from where it is going, and stands still once it is beside them. A follower walled off from its
+owner for six ticks appears beside them. Its combat paths use the same route finder, so a corner
+doesn't strand it short of a fight. Only 1x1 npcs follow this way; the logic is in
+`src/plugins/NpcFollower.ts`. Pair it with `blockwalk=none` and `moverestrict=passthru` so the
+follower neither blocks nor is blocked by the crowd it walks through.
+
+**What changed in 1.5:** inventories. `plugin.pack` takes `inv auto <name>` for an inventory the
+plugin defines in a `.inv` config, so a plugin can hold items of any kind for a player. Ids start at
+1000; an inventory is server-side only, so the client never sees the id.
 
 **What changed in 1.4:** sprites and interfaces. A plugin can ship its own sprites, declared under
 `sprites`; see [Plugin sprites](#plugin-sprites). It can replace an upstream interface with its
@@ -164,6 +178,7 @@ installing server allocates them from reserved ranges and pins them in
 `content/pack/plugin-ids.lock.json`. Server-side-only types (varn, vars, hunt, param, enum,
 struct, dbtable, dbrow, mesanim, category) need no declaration: the build names them itself. Nor
 do map squares and interfaces: the sync reads their ids off the plugin's `maps/` and `.if` files.
+An inventory does need one (`inv auto <name>`, since 1.5), because the engine indexes it by id.
 The id ranges and their reasons are in `content/PLUGINS.md`.
 
 ### Flags
@@ -658,8 +673,9 @@ The manifest names each one:
 ## Seams
 
 A seam is a line in an upstream file that calls into the plugin layer. Every one is marked
-`// @plugin-hook` and listed in `tools/plugins/VerifySeams.ts`, which CI runs. API 1.4 has thirteen
-seams: three in the engine (`onIdleTimer`, `onLogin`, `onCycle`), six in the packer (script
+`// @plugin-hook` and listed in `tools/plugins/VerifySeams.ts`, which CI runs. API 1.6 has seventeen
+seams: four in the engine (`onIdleTimer`, `onLogin`, `onCycle`, and the follower calls in `Npc.ts`),
+three for the follower flag (`NpcType.ts`, the npc config codec and its unpacker), six in the packer (script
 overrides in `Compiler.ts`, config patches in `Configs.ts`, map patches and plugin squares in
 `Maps.ts` and `VersionList.ts`, interface overrides and plugin interface ids in `Interfaces.ts`,
 plugin sprites in `Images.ts`), and four in content (the `login`, `logout` and `npc_death`
