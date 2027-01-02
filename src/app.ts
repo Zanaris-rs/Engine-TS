@@ -9,6 +9,7 @@ import TcpServer from '#/server/tcp/TcpServer.js';
 import Environment from '#/util/Environment.js';
 import { printError, printException, printFatalError, printInfo } from '#/util/Logger.js';
 import { requestShutdown } from '#/util/Shutdown.js';
+import { workerUrl } from '#/util/WorkerUrl.js';
 import { startManagementWeb, startWeb } from '#/web.js';
 import OnDemand from '#/engine/OnDemand.js';
 
@@ -37,9 +38,9 @@ if (OnDemand.cache.count(0) !== 9 || OnDemand.cache.count(2) === 0 || !fs.exists
 }
 
 if (Environment.easyStartup) {
-    new Worker(new URL('./login.ts', import.meta.url));
-    new Worker(new URL('./friend.ts', import.meta.url));
-    new Worker(new URL('./logger.ts', import.meta.url));
+    new Worker(workerUrl('login.ts'));
+    new Worker(workerUrl('friend.ts'));
+    new Worker(workerUrl('logger.ts'));
 }
 
 await World.start();

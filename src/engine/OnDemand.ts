@@ -2,6 +2,7 @@ import FileStream from '#/io/FileStream.js';
 import Packet from '#/io/Packet.js';
 import ClientSocket from '#/server/ClientSocket.js';
 import { printError, printException } from '#/util/Logger.js';
+import { workerUrl } from '#/util/WorkerUrl.js';
 
 import { Worker } from 'worker_threads';
 
@@ -122,7 +123,7 @@ class OnDemand {
             return this.worker;
         }
 
-        const worker = new Worker(new URL('./OnDemandThread.ts', import.meta.url)) as WorkerWithTransfers;
+        const worker = new Worker(workerUrl('engine/OnDemandThread.ts')) as WorkerWithTransfers;
         this.worker = worker;
 
         worker.on('message', (msg: OnDemandWorkerMessage) => this.onWorkerMessage(msg));

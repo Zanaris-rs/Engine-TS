@@ -13,6 +13,8 @@
   "scripts": {
     "account": "tsx tools/server/account.ts",
     "build": "tsx tools/pack/Build.ts",
+    "build:bin": "tsx tools/build/CompileBin.ts",
+    "build:js": "tsx tools/build/CompileJs.ts",
     "cdn:export": "tsx tools/server/cdn-export.ts",
     "clean": "tsx tools/pack/Clean.ts",
     "prune-ids": "tsx tools/pack/PruneIds.ts",
@@ -35,6 +37,7 @@
     "sqlite:reset": "prisma migrate reset --force --schema prisma/singleworld/schema.prisma",
     "sqlite:schema": "prisma migrate dev --schema prisma/singleworld/schema.prisma",
     "start": "npm install && tsx src/app.ts",
+    "start:small": "node --max-old-space-size=160 --max-semi-space-size=4 --optimize-for-size out/src/app.js",
     "test": "tsx --test \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },
@@ -54,6 +57,7 @@
     "@lostcityrs/runescript": "0.9.8",
     "bcrypt-ts": "9.0.2",
     "ejs": "6.0.1",
+    "esbuild": "0.28.0",
     "fastify": "5.12.10",
     "jimp": "1.7.0",
     "kleur": "4.1.5",

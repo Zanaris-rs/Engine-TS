@@ -556,5 +556,62 @@ Content developers should run `npm start`. The server will watch for changes to 
 
 Engine developers should run `npm run dev`. This does what `npm start` does above, but also completely restarts the server when engine code has changed.
 
+## Running on a small host
+
+`npm start` runs the TypeScript through tsx. That is what live reload needs, but
+it costs memory: an esbuild helper process for each thread, and a transpile cache
+in every thread. On a host with 512 MB, compile to plain JavaScript and run it on
+node alone:
+
+```sh
+npm run build:js      # src/ and tools/ -> out/, same layout
+npm run start:small   # node out/src/app.js with a small heap
+```
+
+Pack the cache first (`npm run build`, or copy a packed `data/pack/`):
+`start:small` caps the heap at 160 MB, which is plenty for a running world but
+not for the packer. Set `node.production` in `data/config/world.json`: the
+compiled build has no live reload. Rerun `build:js` after every engine change.
+
+`start:small` passes `--max-old-space-size=160 --max-semi-space-size=4
+--optimize-for-size`. V8 grows its heap toward whatever limit it is given before
+it collects hard, so a smaller limit is what keeps a world's resident size close
+to what it actually uses.
+
+Keep the three together. The heap limit on its own leaves the young generation
+at its default size, and with 29 players the world then ran about 8,000 full
+collections in a minute and a half, taking the average tick from 2.2 ms to
+3.9 ms. With all three it ran four. What the set still costs, about half a
+millisecond a tick, comes mostly from `--optimize-for-size`, which makes V8
+optimize less aggressively.
+
+Measured on revision 289, one world with login, friend and logger off:
+
+| | `npm start` (tsx) | `npm run start:small` |
+| --- | --- | --- |
+| idle, resident | ~550 MB (~470 MB + ~80 MB esbuild helpers) | ~180-220 MB |
+| 29 players, Linux container capped at 512 MB | - | 165-188 MB, peak 170-192 MB |
+| average tick, 29 players | 2.2-2.3 ms | 2.6-3.0 ms |
+
+### One executable
+
+With [Bun](https://bun.sh) installed, `npm run build:bin` puts the runtime,
+the engine and its workers in one file, `out/bin/world`, with no `node_modules`
+beside it. Build for another machine with a target:
+
+```sh
+npm run build:bin -- --target=bun-linux-x64     # out/bin/world-linux-x64
+npm run build:bin -- --target=bun-linux-arm64   # out/bin/world-linux-arm64
+```
+
+Copy the file to the host and run it from a world directory (`data/`, `public/`,
+`view/`), the same as `npm start`. The same rules as `start:small` apply: pack
+first, production on, and rebuild after every engine change.
+
+The executable trades some memory for having nothing to install. In the same
+512 MB Linux container with 29 players it sat at ~235 MB, peaking at ~255 MB,
+against ~165 MB for `start:small`. Its ticks were slightly faster: 7.0 ms
+against 8.9 ms on that container.
+
 ## License
 This project is licensed under the [MIT License](https://opensource.org/licenses/MIT). See the [LICENSE](LICENSE) file for details.

@@ -98,6 +98,7 @@ import type { MapChange } from '#tools/pack/core/Packer.js';
 import { fromBase37, toBase37, toSafeName } from '#/util/JString.js';
 import LinkList from '#/datastruct/LinkList.js';
 import { printDebug, printError, printException, printInfo, printWarning } from '#/util/Logger.js';
+import { workerUrl } from '#/util/WorkerUrl.js';
 import OnDemand from './OnDemand.js';
 import { ObjDelayedRequest } from './entity/ObjDelayedRequest.js';
 import DbTableIndex from '#/cache/config/DbTableIndex.js';
@@ -240,9 +241,9 @@ class World {
      * never post to.
      */
     private startThreads(): void {
-        this.loginThread = new Worker(new URL('../server/login/LoginThread.ts', import.meta.url));
-        this.friendThread = new Worker(new URL('../server/friend/FriendThread.ts', import.meta.url));
-        this.loggerThread = Environment.logger.enabled ? new Worker(new URL('../server/logger/LoggerThread.ts', import.meta.url)) : null;
+        this.loginThread = new Worker(workerUrl('server/login/LoginThread.ts'));
+        this.friendThread = new Worker(workerUrl('server/friend/FriendThread.ts'));
+        this.loggerThread = Environment.logger.enabled ? new Worker(workerUrl('server/logger/LoggerThread.ts')) : null;
 
         this.loginThread.on('message', msg => {
             try {
@@ -1909,7 +1910,7 @@ class World {
     }
 
     private createDevThread() {
-        this.devThread = new Worker(new URL('../cache/DevThread.ts', import.meta.url));
+        this.devThread = new Worker(workerUrl('cache/DevThread.ts'));
 
         this.devThread.on('message', msg => {
             try {
