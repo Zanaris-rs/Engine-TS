@@ -10,6 +10,9 @@ import { register } from 'prom-client';
 
 import { CrcBuffer, CrcTable } from '#/cache/CrcTable.js';
 
+import { CACHE_ARCHIVES, CLIENT_FILES, type CdnKey, allCdnKeys, cacheKey, normalizeCdnBase } from '#/cdn/CdnKeys.js';
+import { CdnRedirects, readClientFiles } from '#/cdn/CdnRedirects.js';
+
 import OnDemand from '#/engine/OnDemand.js';
 import World from '#/engine/World.js';
 
@@ -22,6 +25,7 @@ import { setupRoutes } from '#/server/setup/SetupRoutes.js';
 import WSClientSocket from '#/server/ws/WSClientSocket.js';
 
 import Environment from '#/util/Environment.js';
+import { printInfo } from '#/util/Logger.js';
 import { requestShutdown } from '#/util/Shutdown.js';
 import { tryParseInt } from '#/util/TryParse.js';
 
@@ -63,6 +67,14 @@ function resolveTrustProxy(value: string): boolean | string {
 
     return trimmed;
 }
+
+// The cache keys follow CrcTable as it is now; the client files are hashed once,
+// on the first check, since public/ does not change under a running world.
+let clientCdnKeys: CdnKey[] | null = null;
+const cdn = new CdnRedirects(normalizeCdnBase(Environment.web.cdn), () => {
+    clientCdnKeys ??= allCdnKeys([], readClientFiles(path.join(process.cwd(), 'public', 'client')));
+    return [...allCdnKeys(CrcTable, new Map()), ...clientCdnKeys];
+});
 
 // the fleet sits behind Caddy on loopback, so it needs 'loopback' here for req.ip
 // (and with it the per-address login limits) to be the player rather than Caddy
@@ -195,93 +207,44 @@ fastify.get('/crc:cachebust', async (_req, reply) => {
     reply.send(CrcBuffer.data);
 });
 
-fastify.get<{ Params: { crc: string } }>('/title:crc', async (req, reply) => {
-    const { crc } = req.params;
+// Each archive is served under its crc only, so a stale client 404s rather
+// than caching the wrong bytes. With web.cdn set, an archive the CDN is known to
+// hold is a 302 there instead; the client follows it and checks the crc itself.
+CACHE_ARCHIVES.forEach((archive, index) => {
+    const id = index + 1;
 
-    if (tryParseInt(crc, -1) !== CrcTable[1]) {
-        reply.status(404);
-        return;
-    }
+    fastify.get<{ Params: { crc: string } }>(`/${archive}:crc`, async (req, reply) => {
+        const { crc } = req.params;
 
-    reply.send(OnDemand.cache.read(0, 1));
+        if (tryParseInt(crc, -1) !== CrcTable[id]) {
+            reply.status(404);
+            return;
+        }
+
+        const url = cdn.redirectFor(cacheKey(archive, CrcTable[id]));
+        if (url) {
+            return reply.redirect(url, 302);
+        }
+
+        reply.send(OnDemand.cache.read(0, id));
+    });
 });
 
-fastify.get<{ Params: { crc: string } }>('/config:crc', async (req, reply) => {
-    const { crc } = req.params;
+// The client fetches these next to client.js. Only with web.cdn set do they get
+// a route of their own, ahead of FastifyStatic's wildcard; otherwise
+// FastifyStatic serves them exactly as before.
+if (cdn.enabled) {
+    for (const file of CLIENT_FILES) {
+        fastify.get(`/client/${file}`, async (_req, reply) => {
+            const url = cdn.redirectFor(cdn.keyFor(file));
+            if (url) {
+                return reply.redirect(url, 302);
+            }
 
-    if (tryParseInt(crc, -1) !== CrcTable[2]) {
-        reply.status(404);
-        return;
+            return reply.sendFile(`client/${file}`);
+        });
     }
-
-    reply.send(OnDemand.cache.read(0, 2));
-});
-
-fastify.get<{ Params: { crc: string } }>('/interface:crc', async (req, reply) => {
-    const { crc } = req.params;
-
-    if (tryParseInt(crc, -1) !== CrcTable[3]) {
-        reply.status(404);
-        return;
-    }
-
-    reply.send(OnDemand.cache.read(0, 3));
-});
-
-fastify.get<{ Params: { crc: string } }>('/media:crc', async (req, reply) => {
-    const { crc } = req.params;
-
-    if (tryParseInt(crc, -1) !== CrcTable[4]) {
-        reply.status(404);
-        return;
-    }
-
-    reply.send(OnDemand.cache.read(0, 4));
-});
-
-fastify.get<{ Params: { crc: string } }>('/versionlist:crc', async (req, reply) => {
-    const { crc } = req.params;
-
-    if (tryParseInt(crc, -1) !== CrcTable[5]) {
-        reply.status(404);
-        return;
-    }
-
-    reply.send(OnDemand.cache.read(0, 5));
-});
-
-fastify.get<{ Params: { crc: string } }>('/textures:crc', async (req, reply) => {
-    const { crc } = req.params;
-
-    if (tryParseInt(crc, -1) !== CrcTable[6]) {
-        reply.status(404);
-        return;
-    }
-
-    reply.send(OnDemand.cache.read(0, 6));
-});
-
-fastify.get<{ Params: { crc: string } }>('/wordenc:crc', async (req, reply) => {
-    const { crc } = req.params;
-
-    if (tryParseInt(crc, -1) !== CrcTable[7]) {
-        reply.status(404);
-        return;
-    }
-
-    reply.send(OnDemand.cache.read(0, 7));
-});
-
-fastify.get<{ Params: { crc: string } }>('/sounds:crc', async (req, reply) => {
-    const { crc } = req.params;
-
-    if (tryParseInt(crc, -1) !== CrcTable[8]) {
-        reply.status(404);
-        return;
-    }
-
-    reply.send(OnDemand.cache.read(0, 8));
-});
+}
 
 // map editor routes
 
@@ -337,6 +300,9 @@ fastify.register(FastifyStatic, {
 
 export async function startWeb() {
     await fastify.listen({ port: Environment.web.port, host: Environment.web.host });
+
+    // not awaited: the CDN check runs in the background and never holds up boot
+    cdn.start(printInfo);
 }
 
 // management routes

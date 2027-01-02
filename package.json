@@ -15,6 +15,7 @@
     "build": "tsx tools/pack/Build.ts",
     "build:bin": "tsx tools/build/CompileBin.ts",
     "build:js": "tsx tools/build/CompileJs.ts",
+    "cdn:export": "tsx tools/server/cdn-export.ts",
     "clean": "tsx tools/pack/Clean.ts",
     "prune-ids": "tsx tools/pack/PruneIds.ts",
     "db:migrate": "tsx tools/server/prisma-multi.ts migrate deploy",

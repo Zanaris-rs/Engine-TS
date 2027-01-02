@@ -19,6 +19,13 @@ export interface WorldConfig {
         allowedOrigin: string;
         trustProxy: string;
         managementPort: number;
+        /**
+         * Base URL of a CDN holding the static client files (the 8 cache
+         * archives, the soundfont and the midi wasm) under the keys in
+         * src/cdn/CdnKeys.ts, e.g. https://cdn.example.com. Empty means off:
+         * everything is served from this world, as before.
+         */
+        cdn: string;
     };
     engine: {
         revision: number;
@@ -111,7 +118,8 @@ export function createDefaultWorldConfig(): WorldConfig {
             // the fleet's worlds sit behind Caddy on loopback; an empty value would make
             // every player read as 127.0.0.1 to the per-address login limits
             trustProxy: 'loopback',
-            managementPort: 8898
+            managementPort: 8898,
+            cdn: ''
         },
         engine: {
             revision: 289
@@ -351,6 +359,7 @@ function migrateFromLegacyEnv(defaults: WorldConfig, env: Record<string, string>
     config.web.allowedOrigin = tryParseString(env.WEB_ALLOWED_ORIGIN, config.web.allowedOrigin);
     config.web.trustProxy = tryParseString(env.WEB_TRUST_PROXY, config.web.trustProxy);
     config.web.managementPort = tryParseInt(env.WEB_MANAGEMENT_PORT, config.web.managementPort);
+    config.web.cdn = tryParseString(env.WEB_CDN, config.web.cdn);
 
     config.engine.revision = tryParseInt(env.ENGINE_REVISION, config.engine.revision);
 
