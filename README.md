@@ -578,13 +578,20 @@ compiled build has no live reload. Rerun `build:js` after every engine change.
 it collects hard, so a smaller limit is what keeps a world's resident size close
 to what it actually uses.
 
+Keep the three together. The heap limit on its own leaves the young generation
+at its default size, and with 29 players the world then ran about 8,000 full
+collections in a minute and a half, taking the average tick from 2.2 ms to
+3.9 ms. With all three it ran four. What the set still costs, about half a
+millisecond a tick, comes mostly from `--optimize-for-size`, which makes V8
+optimize less aggressively.
+
 Measured on revision 289, one world with login, friend and logger off:
 
 | | `npm start` (tsx) | `npm run start:small` |
 | --- | --- | --- |
 | idle, resident | ~550 MB (~470 MB + ~80 MB esbuild helpers) | ~180-220 MB |
 | 29 players, Linux container capped at 512 MB | - | 165-188 MB, peak 170-192 MB |
-| average tick, 29 players | 2.3 ms | 3.0 ms |
+| average tick, 29 players | 2.2-2.3 ms | 2.6-3.0 ms |
 
 ### One executable
 
